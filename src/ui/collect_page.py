@@ -7,14 +7,16 @@ from threading import Event
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import (QBrush, QColor, QStandardItem,
                            QStandardItemModel)
-from PySide6.QtWidgets import (QComboBox, QFileDialog, QGroupBox,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGroupBox,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QProgressBar, QPushButton,
-                               QVBoxLayout, QWidget)
+                               QListWidgetItem, QMenu, QMessageBox,
+                               QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
 from ..collector import Collector, finish_collection
 from ..config import load_config, save_config, software_dir
 from ..k8s_client import PATTERN_MAP, build_log_pattern, get_pods_meta
+from ..log_parser import (ParseCancelled, default_output_base,
+                          make_output_paths, parse_logs_to_excel)
 from ..models import DEFAULT_LOG_DIR, CollectSummary, CollectTask, human_size
 from ..ssh_client import SSHClient
 from .host_ns_selector import HostNamespaceSelector
@@ -111,14 +113,52 @@ class _CollectWorker(QThread):
             self.error.emit(str(e))
 
 
+class _ParseWorker(QThread):
+    """后台解析 DBCall 日志并生成明细/汇总 Excel（避免阻塞界面）。"""
+
+    message = Signal(str)          # 进度/结果文本
+    finished_ok = Signal(object)   # ParseResult
+    cancelled = Signal()
+    error = Signal(str)
+
+    def __init__(self, input_path, output_base, parent=None):
+        super().__init__(parent)
+        self.input_path = Path(input_path)
+        self.output_base = Path(output_base)
+        self.cancel = Event()
+
+    def cancel_request(self):
+        self.cancel.set()
+
+    def run(self):
+        try:
+            result = parse_logs_to_excel(
+                self.input_path,
+                output_base=self.output_base,
+                progress=self.message.emit,
+                cancel=self.cancel,
+            )
+            self.finished_ok.emit(result)
+        except ParseCancelled:
+            self.cancelled.emit()
+        except Exception as e:
+            log.exception("解析日志失败")
+            self.error.emit(str(e))
+
+
 class CollectPage(QWidget):
     def __init__(self, hosts_provider, parent=None):
         super().__init__(parent)
         self._worker = None
+        self._parse_worker = None
         self.metas = []
         cfg = load_config()
         # 默认存储目录 = 软件所在目录；用户指定 output_dir 时跟随指定目录
         self.out_dir = Path(cfg.get("output_dir") or str(software_dir()))
+        # 解析结果另存目录（可选）；未设置时默认写到待解析路径的同级目录
+        raw_parse_dir = (cfg.get("parse_output_dir") or "").strip()
+        self.parse_custom_dir = Path(raw_parse_dir) if raw_parse_dir else None
+        self._parse_use_custom = bool(cfg.get("parse_use_custom") and self.parse_custom_dir)
 
         root = QVBoxLayout(self)
         self.selector = HostNamespaceSelector(hosts_provider, self)
@@ -161,6 +201,34 @@ class CollectPage(QWidget):
         agg_row.addWidget(agg_label)
         agg_row.addStretch(1)
         root.addLayout(agg_row)
+
+        parse_row = QHBoxLayout()
+        parse_row.addWidget(QLabel("日志解析:"))
+        self.parse_btn = QPushButton("采集后解析")
+        set_icon(self.parse_btn, "file-text")
+        self.parse_btn.setToolTip(
+            "解析日志中的 #M:DBCall# SQL 记录，生成 *_明细.xlsx 与 *_汇总.xlsx\n"
+            "点击后选择要解析的日志文件夹或单个日志文件")
+        self.parse_cancel_btn = QPushButton("取消解析")
+        set_icon(self.parse_cancel_btn, "x")
+        self.parse_cancel_btn.setEnabled(False)
+        self.parse_cancel_btn.setToolTip("停止正在进行的日志解析")
+        parse_row.addWidget(self.parse_btn)
+        parse_row.addWidget(self.parse_cancel_btn)
+        parse_row.addSpacing(16)
+        self.parse_custom_cb = QCheckBox("结果另存到")
+        self.parse_custom_cb.setToolTip(
+            "勾选后解析结果写到指定目录；不勾选默认写到待解析路径的同级目录")
+        self.parse_custom_cb.setChecked(self._parse_use_custom)
+        parse_row.addWidget(self.parse_custom_cb)
+        self.parse_out_label = QLabel()
+        self.parse_out_label.setMinimumWidth(200)
+        parse_row.addWidget(self.parse_out_label, 1)
+        self.choose_parse_out_btn = QPushButton("选择输出目录")
+        set_icon(self.choose_parse_out_btn, "folder")
+        self.choose_parse_out_btn.setToolTip("选择解析结果 Excel 的另存目录（会记住）")
+        parse_row.addWidget(self.choose_parse_out_btn)
+        root.addLayout(parse_row)
 
         pod_group = QGroupBox("Pod 选择")
         pod_layout = QVBoxLayout(pod_group)
@@ -226,6 +294,10 @@ class CollectPage(QWidget):
         # 命名空间下拉切换时重载 Pod 列表（选中即加载）
         self.selector.ns_combo.currentIndexChanged.connect(lambda _i: self._load_pods())
         self.choose_btn.clicked.connect(self._choose_dir)
+        self.parse_btn.clicked.connect(self._on_parse_clicked)
+        self.parse_cancel_btn.clicked.connect(self._cancel_parse)
+        self.parse_custom_cb.toggled.connect(self._on_parse_custom_toggled)
+        self.choose_parse_out_btn.clicked.connect(self._choose_parse_out_dir)
         self.start_btn.clicked.connect(self.start_collect)
         self.cancel_btn.clicked.connect(self._cancel)
         self.deploy_combo.itemsToggled.connect(self._on_deploy_toggled)
@@ -235,9 +307,176 @@ class CollectPage(QWidget):
         self.pod_list.itemChanged.connect(self._on_pod_item_changed)
 
         self._update_out_label()
+        self._update_parse_out_label()
 
     def _update_out_label(self):
         self.out_label.setText(str(self.out_dir))
+
+    # ---------------- 采集后解析（DBCall → 明细/汇总 Excel） ----------------
+
+    def _update_parse_out_label(self):
+        if self.parse_custom_cb.isChecked() and self.parse_custom_dir:
+            self.parse_out_label.setText(str(self.parse_custom_dir))
+            tip = f"解析结果输出目录: {self.parse_custom_dir}"
+        elif self.parse_custom_cb.isChecked():
+            self.parse_out_label.setText("（未选择目录）")
+            tip = "尚未选择解析结果输出目录"
+        else:
+            self.parse_out_label.setText("默认：待解析路径的同级目录")
+            tip = "解析结果默认写到待解析文件夹（或文件）的同级目录"
+        self.parse_out_label.setToolTip(tip)
+
+    def _parse_output_dir(self):
+        """当前生效的自定义解析输出目录；未启用另存时返回 None（用同级目录）。"""
+        if self.parse_custom_cb.isChecked() and self.parse_custom_dir:
+            return self.parse_custom_dir
+        return None
+
+    def _save_parse_settings(self):
+        data = load_config()
+        data["parse_output_dir"] = str(self.parse_custom_dir) if self.parse_custom_dir else ""
+        data["parse_use_custom"] = bool(self._parse_use_custom)
+        save_config(data)
+
+    def _choose_parse_out_dir(self) -> bool:
+        start = str(self.parse_custom_dir or self.out_dir)
+        d = QFileDialog.getExistingDirectory(self, "选择解析结果输出目录", start)
+        if not d:
+            return False
+        self.parse_custom_dir = Path(d)
+        self._parse_use_custom = True
+        self.parse_custom_cb.blockSignals(True)
+        self.parse_custom_cb.setChecked(True)
+        self.parse_custom_cb.blockSignals(False)
+        self._save_parse_settings()
+        self._update_parse_out_label()
+        return True
+
+    def _on_parse_custom_toggled(self, checked):
+        if checked and not self.parse_custom_dir:
+            if not self._choose_parse_out_dir():
+                # 没选目录就取消勾选，回到默认（同级目录）
+                self.parse_custom_cb.blockSignals(True)
+                self.parse_custom_cb.setChecked(False)
+                self.parse_custom_cb.blockSignals(False)
+                self._parse_use_custom = False
+                self._save_parse_settings()
+                self._update_parse_out_label()
+                return
+        self._parse_use_custom = checked
+        self._save_parse_settings()
+        self._update_parse_out_label()
+
+    def _parse_start_dir(self) -> str:
+        cfg = load_config()
+        last = (cfg.get("parse_last_dir") or "").strip()
+        if last and Path(last).exists():
+            return last
+        dest = getattr(self, "_dest_dir", None)
+        if dest is not None and Path(dest).exists():
+            return str(dest)
+        return str(self.out_dir)
+
+    def _on_parse_clicked(self):
+        """「采集后解析」按钮：弹出菜单选择解析文件夹或单个文件。"""
+        menu = QMenu(self)
+        act_dir = menu.addAction("选择日志文件夹...")
+        act_file = menu.addAction("选择日志文件...")
+        chosen = menu.exec(self.parse_btn.mapToGlobal(
+            self.parse_btn.rect().bottomLeft()))
+        if chosen is act_dir:
+            self._parse_dir_dialog()
+        elif chosen is act_file:
+            self._parse_file_dialog()
+
+    def _parse_dir_dialog(self):
+        d = QFileDialog.getExistingDirectory(
+            self, "选择要解析的日志文件夹", self._parse_start_dir())
+        if d:
+            self._start_parse(Path(d))
+
+    def _parse_file_dialog(self):
+        start = self._parse_start_dir()
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择要解析的日志文件", start,
+            "日志文件 (*.log *.txt);;所有文件 (*)")
+        if path:
+            self._start_parse(Path(path))
+
+    def _confirm_overwrite(self, paths) -> bool:
+        names = "\n".join(str(p) for p in paths)
+        return QMessageBox.question(
+            self, "覆盖已有结果",
+            f"以下解析结果文件已存在，是否覆盖？\n{names}") == QMessageBox.Yes
+
+    def _start_parse(self, input_path):
+        """启动后台解析：结果默认落在输入路径的同级目录，或自定义输出目录。"""
+        input_path = Path(input_path)
+        if self._parse_worker is not None and self._parse_worker.isRunning():
+            self._on_error("正在解析中，请等待完成或取消后再试")
+            return
+        if not input_path.exists():
+            self._on_error(f"要解析的路径不存在: {input_path}")
+            return
+
+        out_dir = self._parse_output_dir()
+        output_base = default_output_base(input_path, out_dir)
+        detail_path, summary_path = make_output_paths(output_base)
+        existing = [p for p in (detail_path, summary_path) if p.exists()]
+        if existing and not self._confirm_overwrite(existing):
+            self.log_panel.append_log("[解析] 已取消（未覆盖已有结果文件）")
+            return
+
+        # 记住上次解析位置，下次对话框直接定位
+        data = load_config()
+        last = str(input_path if input_path.is_dir() else input_path.parent)
+        if data.get("parse_last_dir") != last:
+            data["parse_last_dir"] = last
+            save_config(data)
+
+        self.parse_btn.setEnabled(False)
+        self.parse_cancel_btn.setEnabled(True)
+        self.log_panel.append_log(f"[解析] 开始解析：{input_path}")
+        self.log_panel.append_log(f"[解析] 输出目录：{output_base.parent}")
+
+        worker = _ParseWorker(input_path, output_base, parent=self)
+        worker.message.connect(self._on_parse_message)
+        # 带上 worker 身份：旧线程迟到的信号不会误清新任务的按钮状态
+        worker.finished_ok.connect(lambda res, w=worker: self._on_parse_finished(w, res))
+        worker.cancelled.connect(lambda w=worker: self._on_parse_cancelled(w))
+        worker.error.connect(lambda msg, w=worker: self._on_parse_error(w, msg))
+        self._parse_worker = worker
+        worker.start()
+
+    def _reset_parse_buttons(self, worker=None):
+        if worker is not None and worker is not self._parse_worker:
+            return
+        self.parse_btn.setEnabled(True)
+        self.parse_cancel_btn.setEnabled(False)
+        self._parse_worker = None
+
+    def _on_parse_message(self, msg):
+        self.log_panel.append_log(f"[解析] {msg}")
+
+    def _on_parse_finished(self, worker, result):
+        self._reset_parse_buttons(worker)
+
+    def _on_parse_cancelled(self, worker):
+        if worker is not self._parse_worker:
+            return
+        self._reset_parse_buttons(worker)
+        self.log_panel.append_log("[解析] 已取消，未生成结果文件")
+
+    def _on_parse_error(self, worker, msg):
+        if worker is not self._parse_worker:
+            return
+        self._reset_parse_buttons(worker)
+        self.log_panel.append_log(f"[错误] 解析失败: {msg}")
+
+    def _cancel_parse(self):
+        if self._parse_worker:
+            self._parse_worker.cancel_request()
+            self.log_panel.append_log("[解析] 取消请求已发送，正在停止...")
 
     def _choose_dir(self):
         d = QFileDialog.getExistingDirectory(self, "选择存储目录", str(self.out_dir))
@@ -444,11 +683,15 @@ class CollectPage(QWidget):
             self.log_panel.append_log("取消请求已发送，正在停止...")
 
     def closeEvent(self, event):
-        # 关闭窗口时停止仍在运行的采集线程，避免 "QThread: Destroyed while thread is still running"
+        # 关闭窗口时停止仍在运行的采集/解析线程，避免 "QThread: Destroyed while thread is still running"
         if self._worker and self._worker.isRunning():
             self._worker.cancel_request()
             self._worker.wait(3000)
         self._worker = None
+        if self._parse_worker and self._parse_worker.isRunning():
+            self._parse_worker.cancel_request()
+            self._parse_worker.wait(5000)
+        self._parse_worker = None
         super().closeEvent(event)
 
     def _on_error(self, msg):
