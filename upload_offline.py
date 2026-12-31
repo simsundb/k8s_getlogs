@@ -199,7 +199,7 @@ SYNC_EXCLUDES: List[str] = [
     ".DS_Store", "._*", ".git/", ".venv/", "venv/", "node_modules/",
     "data/", "logs/", "run/", "config/", "dist/", "offline_packages/", "backups/",
     ".env", ".env.bak*", ".env.local", ".session_secret",
-    "*.bak", "*.bak.*", "*.sqlite3", "*.sqlite3-*", "deploy_secrets*",
+    "*.bak", "*.bak.*", "*.sqlite3", "*.sqlite3-*", "deploy_secrets*", "sso.json",
     "db-config.json", "db.properties", ".db-config-*", ".build/", "*.xlsx",
 ]
 
