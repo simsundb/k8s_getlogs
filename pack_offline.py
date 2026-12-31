@@ -6,13 +6,15 @@ pack_offline.py —— 多项目统一离线打包脚本（在 macOS / Linux 本
 作者：SunZH | 部门：资源管控中心
 
 ==============================================================
-它是哪 2 个统一脚本之一
+它是 3 个统一脚本之一
 --------------------------------------------------------------
-统一离线部署方案一共只有 **2 个脚本**：
-  1) 本脚本 pack_offline.py：在本机把项目打成离线包（自动包含第 2 个脚本 appctl.sh）
-  2) appctl.sh：在服务器上执行启动/状态/停止/重启/指定端口（已打进每个离线包）
+统一离线部署方案一共 **3 个脚本**（8 个受管项目各持有一份完全相同的副本，由
+workspace 根目录的 sync_scripts.py 统一同步）：
+  1) 本脚本 pack_offline.py：在本机打包，生成离线包 + SHA256SUMS.txt（自动注入 appctl.sh）
+  2) upload_offline.py：维护者内部使用的上传/rsync 快速发布工具（不打进离线包逻辑）
+  3) appctl.sh：服务器端启动/状态/停止/重启/指定端口（已打进每个离线包）
 
-上传/拷贝由你**人工完成**（scp / U 盘 / 堡垒机等均可），本脚本不联网上传、
+普通用户可**人工拷贝**（scp / U 盘 / 堡垒机等均可），本脚本不联网上传、
 不执行 SSH、不保存任何服务器密码。
 
 ==============================================================
@@ -24,7 +26,7 @@ pack_offline.py —— 多项目统一离线打包脚本（在 macOS / Linux 本
   db_monitor_dsh       8004                    8004
   gk_url               8011                    8011
 
-本机 macOS 只负责打包；一次命令自动打出 3 个项目 × 2 种 Linux 架构离线包：
+本机 macOS 只负责打包；一次命令自动打出全部受管项目 × 2 种 Linux 架构离线包：
   - linux-x86_64 ：给 86 使用
   - linux-aarch64：给 50 使用
 所有包都内置目标架构运行依赖，目标服务器不能上网也能安装启动。
@@ -32,7 +34,7 @@ pack_offline.py —— 多项目统一离线打包脚本（在 macOS / Linux 本
 ==============================================================
 最简单的用法
 --------------------------------------------------------------
-  # 1) 一条命令打全部 3 个项目 × 2 种架构离线包 → offline_packages/
+  # 1) 一条命令打全部受管项目 × 2 种架构离线包 → offline_packages/
   python3 pack_offline.py
 
   # 2) 可选：只打某个项目 / 某种架构
@@ -106,15 +108,24 @@ for _stream in (sys.stdout, sys.stderr):
 ROOT = Path(__file__).resolve().parent
 APPCTL = ROOT / "appctl.sh"
 DEFAULT_OUT = ROOT / "offline_packages"
-PROJECT_NAMES = ("db_diff", "analyze_scheduler", "db_monitor_dsh", "gk_url", "gk_git_check", "gk_files", "gk_tools")
+# 受管项目清单（必须与下方 PROJECTS 的 key 完全一致；新增项目时两处一起改）
+PROJECT_NAMES = ("db_diff", "analyze_scheduler", "db_monitor_dsh", "gk_url",
+                 "gk_git_check", "gk_files", "gk_tools", "release_console")
 
 
 def _detect_workspace() -> Tuple[Path, Optional[str]]:
-    """脚本既可放在 02.ai_project 根目录，也可拷贝到 3 个项目目录同步使用。"""
+    """脚本既可放在 02.ai_project 根目录，也可拷贝到各受管项目目录同步使用。
+    先按「当前目录名是否受管项目」判断（最可靠，支持任意一个项目目录），
+    再按「根目录下是否同时存在多个受管项目目录」兜底。"""
+    if ROOT.name in PROJECT_NAMES and not all((ROOT / name).is_dir() for name in PROJECT_NAMES):
+        return ROOT.parent, ROOT.name
     if all((ROOT / name).is_dir() for name in PROJECT_NAMES):
         return ROOT, None
-    if ROOT.name in PROJECT_NAMES:
-        return ROOT.parent, ROOT.name
+    # 兼容新增项目尚未补齐全部 8 个目录的早期工作区
+    if any((ROOT / name).is_dir() for name in PROJECT_NAMES):
+        return ROOT, None
+    if ROOT.parent.name and ROOT.name not in PROJECT_NAMES:
+        return ROOT, None
     return ROOT, None
 
 
@@ -154,6 +165,11 @@ PROJECTS: Dict[str, Dict[str, object]] = {
     "gk_tools": {
         "label": "gk_tools 工具平台（Excel/CSV 导入 GaussDB）",
         "dir": WORKSPACE / "gk_tools",
+        "prefix": "",
+    },
+    "release_console": {
+        "label": "release_console 86 服务统一管理台",
+        "dir": WORKSPACE / "release_console",
         "prefix": "",
     },
 }
@@ -223,7 +239,23 @@ def latest(paths: List[Path]) -> Optional[Path]:
 
 
 
-def _build_gk_git_check_package(pdir: Path, arch: str) -> Path:
+def _find_analyze_pkg(arch: str, out_dir: Optional[Path] = None) -> Optional[Path]:
+    """查找 analyze_scheduler 离线包（提供目标架构 Python 运行时）。
+    优先本次输出目录 out_dir，其次脚本目录/工作区 default offline_packages。"""
+    candidates: List[Path] = []
+    if out_dir is not None:
+        candidates.append(out_dir / f"analyze_scheduler-linux-{arch}-offline.tar.gz")
+    candidates += [
+        ROOT / "offline_packages" / f"analyze_scheduler-linux-{arch}-offline.tar.gz",
+        WORKSPACE / "offline_packages" / f"analyze_scheduler-linux-{arch}-offline.tar.gz",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _build_gk_git_check_package(pdir: Path, arch: str, out_dir: Optional[Path] = None) -> Path:
     """gk_git_check 离线包：应用源码 + 复用 analyze_scheduler 离线包内的目标架构 Python 运行时 +
     vendor/wheels（离线创建 .venv 所需依赖），目标机无需联网。"""
     dist = pdir / "dist"
@@ -232,12 +264,7 @@ def _build_gk_git_check_package(pdir: Path, arch: str) -> Path:
     if pkg.exists():
         pkg.unlink()
 
-    analyze_pkg = None
-    for cand in (ROOT / "offline_packages" / f"analyze_scheduler-linux-{arch}-offline.tar.gz",
-                 WORKSPACE / "offline_packages" / f"analyze_scheduler-linux-{arch}-offline.tar.gz"):
-        if cand.is_file():
-            analyze_pkg = cand
-            break
+    analyze_pkg = _find_analyze_pkg(arch, out_dir)
     if analyze_pkg is None:
         raise RuntimeError(
             f"缺少 {arch} 架构的内置 Python 运行时来源："
@@ -348,13 +375,12 @@ def _build_gk_git_check_package(pdir: Path, arch: str) -> Path:
         ti.size = len(info_txt); ti.mode = 0o644
         ti.uid = ti.gid = 0; ti.uname = ti.gname = "root"
         tf.addfile(ti, io.BytesIO(info_txt))
-    import shutil as _sh
-    _sh.rmtree(extra_dir, ignore_errors=True)
+    # 注意：extra_dir 是持久化 wheel 缓存，打包成功后保留，供下次免联网复用
     say(f"[构建] gk_git_check（FastAPI）源码 + 内置 Python 运行时 + 离线 wheels 已归档：{pkg.name}")
     return pkg
 
 
-def _build_gk_files_package(pdir: Path, arch: str) -> Path:
+def _build_gk_files_package(pdir: Path, arch: str, out_dir: Optional[Path] = None) -> Path:
     """gk_files 离线包：应用源码（app/、INIT.SQL、scripts/、.env.example）+
     复用 analyze_scheduler 离线包内的目标架构 Python 运行时（vendor/python）与通用 wheels
     （vendor/wheels：fastapi / uvicorn / python-multipart / psycopg2-binary 等），
@@ -365,12 +391,7 @@ def _build_gk_files_package(pdir: Path, arch: str) -> Path:
     if pkg.exists():
         pkg.unlink()
 
-    analyze_pkg = None
-    for cand in (ROOT / "offline_packages" / f"analyze_scheduler-linux-{arch}-offline.tar.gz",
-                 WORKSPACE / "offline_packages" / f"analyze_scheduler-linux-{arch}-offline.tar.gz"):
-        if cand.is_file():
-            analyze_pkg = cand
-            break
+    analyze_pkg = _find_analyze_pkg(arch, out_dir)
     if analyze_pkg is None:
         raise RuntimeError(
             f"缺少 {arch} 架构的内置 Python 运行时来源："
@@ -475,7 +496,7 @@ def _build_gk_files_package(pdir: Path, arch: str) -> Path:
     return pkg
 
 
-def _build_gk_url_package(pdir: Path, arch: str) -> Path:
+def _build_gk_url_package(pdir: Path, arch: str, out_dir: Optional[Path] = None) -> Path:
     """gk_url 离线包：应用源码（gk_url.py / tickets.py / auth.py / README.md / web/）+
     纯 Python 驱动 vendor/pymysql + 复用 analyze_scheduler 离线包内的目标架构 Python
     运行时（vendor/python）与 psycopg2-binary wheel（vendor/wheels），
@@ -486,12 +507,7 @@ def _build_gk_url_package(pdir: Path, arch: str) -> Path:
     if pkg.exists():
         pkg.unlink()
 
-    analyze_pkg = None
-    for cand in (WORKSPACE / "offline_packages" / f"analyze_scheduler-linux-{arch}-offline.tar.gz",
-                 ROOT / "offline_packages" / f"analyze_scheduler-linux-{arch}-offline.tar.gz"):
-        if cand.is_file():
-            analyze_pkg = cand
-            break
+    analyze_pkg = _find_analyze_pkg(arch, out_dir)
     if analyze_pkg is None:
         raise RuntimeError(
             f"缺少 {arch} 架构的内置 Python 运行时来源："
@@ -593,7 +609,96 @@ def _build_gk_url_package(pdir: Path, arch: str) -> Path:
     return pkg
 
 
-def _build_gk_tools_package(pdir: Path, arch: str) -> Path:
+def _build_release_console_package(pdir: Path, arch: str, out_dir: Optional[Path] = None) -> Path:
+    """release_console 离线包：应用源码（server.py / start.sh / static/ / console.server.json / README.md）+
+    复用 analyze_scheduler 离线包内的目标架构内置 Python 运行时（vendor/python，3.11）。
+    目标机（86）系统 python3 是 3.6 不满足要求，appctl.sh 启动时优先使用包内 vendor/python。
+    服务端部署时 appctl.sh 以服务端模式启动（0.0.0.0:8899，本机执行、不走 SSH），
+    首次启动缺少 console.json 时由 console.server.json 模板生成。"""
+    dist = pdir / "dist"
+    dist.mkdir(parents=True, exist_ok=True)
+    pkg = dist / f"release_console-linux-{arch}-offline.raw.tar.gz"
+    if pkg.exists():
+        pkg.unlink()
+
+    analyze_pkg = _find_analyze_pkg(arch, out_dir)
+    if analyze_pkg is None:
+        raise RuntimeError(
+            f"缺少 {arch} 架构的内置 Python 运行时来源："
+            f"offline_packages/analyze_scheduler-linux-{arch}-offline.tar.gz（请先打包 analyze_scheduler）"
+        )
+
+    for rel in ("server.py", "start.sh", "console.server.json", "README.md", "static/index.html",
+                "pack_offline.py", "upload_offline.py"):
+        if not (pdir / rel).is_file():
+            raise RuntimeError(f"release_console 缺少文件：{pdir / rel}")
+
+    def _bad(rel: str) -> bool:
+        base = rel.rsplit("/", 1)[-1]
+        return (base in (".DS_Store", "__pycache__", ".env") or base.startswith("._")
+                or base.endswith(".pyc") or "/.git/" in f"/{rel}/")
+
+    with tarfile.open(pkg, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+        def add_file(src: Path, arc: str) -> None:
+            if _bad(arc):
+                return
+            ti = tf.gettarinfo(str(src), arcname=arc)
+            ti.uid = ti.gid = 0
+            ti.uname = ti.gname = "root"
+            with open(src, "rb") as fh:
+                tf.addfile(ti, fh)
+
+        # 应用源码（根目录直接放文件，与统一离线包结构一致；console.json 由 appctl 首次启动时从模板生成，不覆盖现场配置）
+        for rel in ("server.py", "start.sh", "console.server.json", "README.md",
+                    "pack_offline.py", "upload_offline.py"):
+            add_file(pdir / rel, rel)
+        for child in sorted((pdir / "static").rglob("*")):
+            if child.is_dir():
+                continue
+            rel = "static/" + child.relative_to(pdir / "static").as_posix()
+            add_file(child, rel)
+
+        # 复用 analyze_scheduler 离线包中的目标架构 Python 运行时
+        with tarfile.open(analyze_pkg, "r:gz") as src_tf:
+            for m in src_tf.getmembers():
+                name = m.name[2:] if m.name.startswith("./") else m.name
+                if "/vendor/python/" in name or name.endswith("/vendor/python"):
+                    part = name.split("/vendor/python", 1)[1].lstrip("/")
+                    arc = "vendor/python" + (("/" + part) if part else "")
+                    if not arc or arc.endswith("/."):
+                        continue
+                    m2 = m
+                    m2.name = arc
+                    m2.uid = m2.gid = 0
+                    m2.uname = m2.gname = "root"
+                    m2.pax_headers = {}
+                    if m2.isdir():
+                        tf.addfile(m2)
+                    elif m2.isfile():
+                        f = src_tf.extractfile(m)
+                        if f is not None:
+                            tf.addfile(m2, f)
+                    elif m2.issym() or m2.islnk():
+                        tf.addfile(m2)
+
+        info_txt = (
+            "PKG_PROJECT=release_console\n"
+            f"PKG_ARCH={arch}\n"
+            "DEFAULT_PORT=8899\n"
+            "VERSION=1.0.0\n"
+        ).encode("utf-8")
+        ti = tarfile.TarInfo("PACKAGE_INFO.txt")
+        ti.size = len(info_txt)
+        ti.mode = 0o644
+        ti.mtime = int(time.time())
+        ti.uid = ti.gid = 0
+        ti.uname = ti.gname = "root"
+        tf.addfile(ti, io.BytesIO(info_txt))
+    say(f"[构建] release_console 源码 + 内置 Python 运行时已归档：{pkg.name}")
+    return pkg
+
+
+def _build_gk_tools_package(pdir: Path, arch: str, out_dir: Optional[Path] = None) -> Path:
     """gk_tools 离线包：应用源码（app/、INIT.SQL、scripts/、.env.example、README.md）+
     复用 analyze_scheduler 离线包内的目标架构 Python 运行时（vendor/python）与通用 wheels
     （fastapi / uvicorn / python-multipart / psycopg2-binary 等），并附带 openpyxl / pypinyin /
@@ -605,12 +710,7 @@ def _build_gk_tools_package(pdir: Path, arch: str) -> Path:
     if pkg.exists():
         pkg.unlink()
 
-    analyze_pkg = None
-    for cand in (ROOT / "offline_packages" / f"analyze_scheduler-linux-{arch}-offline.tar.gz",
-                 WORKSPACE / "offline_packages" / f"analyze_scheduler-linux-{arch}-offline.tar.gz"):
-        if cand.is_file():
-            analyze_pkg = cand
-            break
+    analyze_pkg = _find_analyze_pkg(arch, out_dir)
     if analyze_pkg is None:
         raise RuntimeError(
             f"缺少 {arch} 架构的内置 Python 运行时来源："
@@ -738,8 +838,10 @@ def _build_gk_tools_package(pdir: Path, arch: str) -> Path:
     return pkg
 
 
-def build_source_package(project: str, arch: str, refresh_deps: bool = False) -> Path:
-    """调用各项目既有构建方式生成原始离线包，返回原始包路径。"""
+def build_source_package(project: str, arch: str, refresh_deps: bool = False,
+                         out_dir: Optional[Path] = None) -> Path:
+    """调用各项目既有构建方式生成原始离线包，返回原始包路径。
+    out_dir 用于定位本次已生成的 analyze_scheduler 离线包（自定义 --out 场景）。"""
     info = PROJECTS[project]
     pdir: Path = info["dir"]  # type: ignore[assignment]
     if not pdir.is_dir():
@@ -771,16 +873,19 @@ def build_source_package(project: str, arch: str, refresh_deps: bool = False) ->
         return pkg
 
     if project == "gk_url":
-        return _build_gk_url_package(pdir, arch)
+        return _build_gk_url_package(pdir, arch, out_dir=out_dir)
 
     if project == "gk_git_check":
-        return _build_gk_git_check_package(pdir, arch)
+        return _build_gk_git_check_package(pdir, arch, out_dir=out_dir)
 
     if project == "gk_files":
-        return _build_gk_files_package(pdir, arch)
+        return _build_gk_files_package(pdir, arch, out_dir=out_dir)
 
     if project == "gk_tools":
-        return _build_gk_tools_package(pdir, arch)
+        return _build_gk_tools_package(pdir, arch, out_dir=out_dir)
+
+    if project == "release_console":
+        return _build_release_console_package(pdir, arch, out_dir=out_dir)
 
     if project == "db_monitor_dsh":
         script = pdir / "deploy" / "release_offline.sh"
@@ -998,7 +1103,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
             say(f"[{project}] {label}  → linux-{arch}")
             say("-" * 68)
             try:
-                src = build_source_package(project, arch, refresh_deps=bool(args.refresh_deps))
+                src = build_source_package(project, arch, refresh_deps=bool(args.refresh_deps), out_dir=out_dir)
                 dst = out_dir / f"{project}-linux-{arch}-offline.tar.gz"
                 inject_appctl(src, dst, prefix, default_port=args.port, project=project)
                 verify_package(dst, prefix + "appctl.sh")
@@ -1049,9 +1154,9 @@ def cmd_pack(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     default_project = CURRENT_PROJECT or "all"
     epilog = """\
-常用示例（在 02.ai_project 根目录：默认全部 3 个项目；在某个项目目录内：默认只打本项目）:
+常用示例（在 02.ai_project 根目录：默认全部受管项目；在某个项目目录内：默认只打本项目）:
   python3 pack_offline.py                                   # 默认项目 × 2 种架构（x86_64 + aarch64）
-  python3 pack_offline.py --project all                     # 明确打全部 3 个项目
+  python3 pack_offline.py --project all                     # 明确打全部受管项目
   python3 pack_offline.py --project db_diff                 # 只打包 db_diff（两种架构）
   python3 pack_offline.py --project analyze_scheduler --arch aarch64
   python3 pack_offline.py --arch x86_64 --out /tmp/offline   # 指定输出目录
@@ -1065,12 +1170,12 @@ def build_parser() -> argparse.ArgumentParser:
 """
     ap = argparse.ArgumentParser(
         prog="pack_offline.py",
-        description="db_diff / analyze_scheduler / db_monitor_dsh / gk_url / gk_git_check / gk_files / gk_tools 统一离线打包（x86_64 + aarch64）",
+        description="db_diff / analyze_scheduler / db_monitor_dsh / gk_url / gk_git_check / gk_files / gk_tools / release_console 统一离线打包（x86_64 + aarch64）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=epilog,
     )
     ap.add_argument("--project", default=default_project,
-                    help=f"项目：默认 {default_project}；all / db_diff / analyze_scheduler / db_monitor_dsh / gk_url / gk_git_check / gk_files / gk_tools，支持逗号分隔")
+                    help=f"项目：默认 {default_project}；all / db_diff / analyze_scheduler / db_monitor_dsh / gk_url / gk_git_check / gk_files / gk_tools / release_console，支持逗号分隔")
     ap.add_argument("--arch", choices=("all", "x86_64", "aarch64"), default="all",
                     help="目标架构：all（默认，两种都打）/ x86_64（86）/ aarch64（50 麒麟）")
     ap.add_argument("--out", default=str(DEFAULT_OUT), help=f"输出目录（默认 {DEFAULT_OUT}）")

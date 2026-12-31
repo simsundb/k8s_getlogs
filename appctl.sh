@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # =============================================================================
-# appctl.sh —— db_diff / analyze_scheduler / db_monitor_dsh / gk_url 通用离线启动脚本
+# appctl.sh —— db_diff / analyze_scheduler / db_monitor_dsh / gk_url / gk_git_check /
+#              gk_files / gk_tools / release_console 通用离线启动脚本
 # -----------------------------------------------------------------------------
 # 作者：SunZH | 部门：资源管控中心
 #
-# 这是“统一离线部署方案”的 2 个脚本之一（另一个是本机打包脚本 pack_offline.py）：
+# 这是“统一离线部署方案”的 3 个脚本之一（另两个是 pack_offline.py、upload_offline.py）：
 #   - 离线包内已自带 appctl.sh（位于项目根目录；解压后直接运行）
 #   - 同一份脚本自动识别当前目录是哪个项目，统一支持：
 #       --start / --status / --stop / --pause / --restart / --port / --logs
@@ -23,7 +24,7 @@
 #   bash appctl.sh --logs 200               # 查看最近 200 行日志
 #   bash appctl.sh --help                   # 查看本帮助
 #
-# 四个项目默认端口（手动部署时请按目标服务器实际空闲端口传 --port）：
+# 各项目默认端口（手动部署时请按目标服务器实际空闲端口传 --port）：
 #   db_diff            86(172.19.134.86):8001    50(172.19.141.50):8013
 #   analyze_scheduler  86:8002                   50:8003
 #   db_monitor_dsh     86:8004                   50:8004
@@ -31,6 +32,7 @@
 #   gk_git_check       86:8006                   50:8006
 #   gk_files           86:8007                   50:8007
 #   gk_tools           86:8012                   50:8012
+#   release_console    86:8899                   50:8899
 #
 # 手动拷贝（本脚本不负责上传，由你自行 scp / 拷贝离线包）：
 #   db_diff 包（根目录解压）：
@@ -154,6 +156,8 @@ detect_project() {
         KIND="gk_tools"
     elif [ -f "$APP_DIR/INIT.SQL" ] && [ -f "$APP_DIR/app/main.py" ] && [ -f "$APP_DIR/requirements.txt" ]; then
         KIND="gk_files"
+    elif [ -f "$APP_DIR/server.py" ] && [ -f "$APP_DIR/start.sh" ] && [ -d "$APP_DIR/static" ]; then
+        KIND="release_console"
     else
         die "无法识别当前目录的项目类型：$APP_DIR
 请确认这是从统一离线包解压出来的项目目录（包含 dbdiff/ 或 platformctl.sh 或 monitorctl.sh）。"
@@ -234,6 +238,12 @@ resolve_port() {
             fi
             fallback=8012
             ;;
+        release_console)
+            if [ -f "$APP_DIR/run/port" ]; then
+                p="$(tr -dc '0-9' < "$APP_DIR/run/port" 2>/dev/null)"
+            fi
+            fallback=8899
+            ;;
     esac
     if [ -z "$p" ] && [ -f "$APP_DIR/PACKAGE_INFO.txt" ]; then
         p="$(grep -E '^DEFAULT_PORT=' "$APP_DIR/PACKAGE_INFO.txt" 2>/dev/null | tail -1 | cut -d= -f2 | tr -dc '0-9')"
@@ -261,7 +271,8 @@ save_port() {
     case "$KIND" in
         db_diff)
             mkdir -p "$APP_DIR/data"
-            printf 'PORT=%s\n' "$p" > "$APP_DIR/data/service.conf"
+            # 保留 service.conf 中除 PORT 外的其他配置行（db_diff_ctl.sh 会 source 该文件）
+            set_kv_file "$APP_DIR/data/service.conf" "PORT" "$p"
             printf '{"port": %s}\n' "$p" > "$APP_DIR/data/port.json"
             ;;
         analyze_scheduler)
@@ -299,6 +310,10 @@ save_port() {
             ;;
         gk_tools)
             mkdir -p "$APP_DIR/run" "$APP_DIR/data" "$APP_DIR/logs"
+            printf '%s\n' "$p" > "$APP_DIR/run/port" 2>/dev/null || true
+            ;;
+        release_console)
+            mkdir -p "$APP_DIR/run" "$APP_DIR/logs"
             printf '%s\n' "$p" > "$APP_DIR/run/port" 2>/dev/null || true
             ;;
     esac
@@ -385,6 +400,36 @@ monitor_python_ready() {
 }
 
 # -----------------------------------------------------------------------------
+# 进程身份校验：仅凭 PID 存活不足以证明是「本项目的进程」（PID 可能被系统复用），
+# 额外核对命令行 / 工作目录，避免 stop/restart 误杀同机其他服务。
+# -----------------------------------------------------------------------------
+pid_alive() {
+    local pid="$1"
+    [ -n "$pid" ] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    case "$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]')" in
+        Z*) return 1 ;;
+    esac
+    return 0
+}
+
+pid_cmd_contains() {
+    local pid="$1" pat="$2"
+    ps -o args= -p "$pid" 2>/dev/null | grep -Fq -- "$pat"
+}
+
+pid_cwd_is_app() {
+    local pid="$1" cwd=""
+    if [ -e "/proc/$pid/cwd" ]; then
+        cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+    elif command -v lsof >/dev/null 2>&1; then
+        cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
+    fi
+    [ -z "$cwd" ] && return 0   # 无法读取时不做否定判断，交给命令行匹配兜底
+    [ "$cwd" = "$APP_DIR" ]
+}
+
+# -----------------------------------------------------------------------------
 # gk_url（内网地址导航中心）：Web 服务本身纯 Python 标准库实现；
 #   申请单统计（GaussDB）需要 psycopg2，数据同步（MySQL）使用源码内置 vendor/pymysql。
 #   离线包内自带 vendor/python（Python 3.11 运行时）+ vendor/wheels（psycopg2-binary），
@@ -468,7 +513,7 @@ url_running_pid() {
     [ -f "$pidf" ] || return 1
     pid="$(tr -dc '0-9' < "$pidf" 2>/dev/null)"
     [ -n "$pid" ] || return 1
-    if kill -0 "$pid" 2>/dev/null; then
+    if pid_alive "$pid" && pid_cmd_contains "$pid" "gk_url.py"; then
         echo "$pid"
         return 0
     fi
@@ -485,6 +530,7 @@ do_url_start() {
             kill "$pid" 2>/dev/null || true
             for i in $(seq 1 25); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
             kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+            sleep 0.3
             rm -f "$APP_DIR/run/gk_url.pid"
         else
             info "gk_url 已在运行（PID $pid），如需重启请用: bash appctl.sh --restart"
@@ -497,11 +543,21 @@ do_url_start() {
     nohup "$PY_BIN" -u "$APP_DIR/gk_url.py" --host 0.0.0.0 --port "$port" >> "$APP_DIR/logs/app.log" 2>&1 &
     newpid=$!
     echo "$newpid" > "$APP_DIR/run/gk_url.pid"
-    sleep 1.5
+    # 轮询等待进程稳定 + 健康检查（最多 10 秒），避免启动慢时误判失败
+    local i=0 healthy=0
+    while [ "$i" -lt 20 ]; do
+        if ! kill -0 "$newpid" 2>/dev/null; then break; fi
+        if command -v curl >/dev/null 2>&1 && \
+           curl --noproxy '*' -fsS -m 2 "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; then
+            healthy=1; break
+        fi
+        sleep 0.5; i=$((i + 1))
+    done
     if kill -0 "$newpid" 2>/dev/null; then
         ip="$(hostname -I 2>/dev/null | awk '{print $1}')"; ip="${ip:-$(hostname -i 2>/dev/null | awk '{print $1}')}"; ip="${ip:-<服务器IP>}"
         say "gk_url 启动成功（PID $newpid）"
         say "访问地址：http://${ip}:${port}/"
+        [ "$healthy" -eq 1 ] && say "健康检查：OK  http://127.0.0.1:${port}/healthz"
     else
         rm -f "$APP_DIR/run/gk_url.pid"
         die "gk_url 启动失败，请查看日志：bash appctl.sh --logs"
@@ -520,6 +576,7 @@ do_url_stop() {
     kill "$pid" 2>/dev/null || true
     for i in $(seq 1 25); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
     kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+    sleep 0.3
     rm -f "$APP_DIR/run/gk_url.pid"
     say "gk_url 已停止"
 }
@@ -530,7 +587,7 @@ do_url_status() {
     if [ -n "$pid" ]; then
         say "状态：运行中（PID $pid，端口 $PORT）"
         if command -v curl >/dev/null 2>&1; then
-            if curl -fsS -m 3 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+            if curl --noproxy '*' -fsS -m 3 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
                 say "健康检查：OK  http://127.0.0.1:${PORT}/healthz"
             else
                 warn "健康检查：未响应 http://127.0.0.1:${PORT}/healthz"
@@ -548,6 +605,137 @@ do_url_logs() {
         tail -n "$n" "$APP_DIR/logs/app.log"
     else
         info "日志文件还不存在：$APP_DIR/logs/app.log"
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# release_console（86 服务统一管理台，Python 标准库 Web）：服务端模式（本机执行，不走 SSH）
+# 仅依赖 Python 3.7+ 标准库，优先用包内 vendor/python（86 系统自带 3.6 不满足）
+# -----------------------------------------------------------------------------
+CONSOLE_PY_BIN=""
+CONSOLE_PID_FILE="$APP_DIR/run/console.pid"
+
+console_running_pid() {
+    local pidf="$CONSOLE_PID_FILE" pid
+    [ -f "$pidf" ] || return 1
+    pid="$(tr -dc '0-9' < "$pidf" 2>/dev/null)"
+    [ -n "$pid" ] || return 1
+    if pid_alive "$pid" && pid_cmd_contains "$pid" "$APP_DIR/server.py"; then
+        echo "$pid"
+        return 0
+    fi
+    return 1
+}
+
+prepare_console() {
+    mkdir -p "$APP_DIR/logs" "$APP_DIR/run" 2>/dev/null || true
+    CONSOLE_PID_FILE="$APP_DIR/run/console.pid"
+    # 首次启动：缺少 console.json 时用服务端模式模板（0.0.0.0 + 本机执行）
+    if [ ! -f "$APP_DIR/console.json" ] && [ -f "$APP_DIR/console.server.json" ]; then
+        cp "$APP_DIR/console.server.json" "$APP_DIR/console.json"
+        info "未发现 console.json，已从 console.server.json 创建（服务端模式：0.0.0.0 监听 + 本机执行）"
+    fi
+    # 选择 Python 解释器：vendor/python > .venv > 系统 python3.11/3.8/3.7（必须 >= 3.7）
+    local cand
+    for cand in "$APP_DIR/vendor/python/bin/python3" "$APP_DIR/.venv/bin/python3" \
+                "$(command -v python3.11 2>/dev/null || true)" "$(command -v python3.8 2>/dev/null || true)" \
+                "$(command -v python3 2>/dev/null || true)" /usr/bin/python3 /usr/local/bin/python3; do
+        [ -n "$cand" ] && [ -x "$cand" ] || continue
+        if "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3,7) else 1)' >/dev/null 2>&1; then
+            CONSOLE_PY_BIN="$cand"
+            return 0
+        fi
+    done
+    die "未找到 Python 3.7 及以上解释器（release_console 不支持 86 自带的 Python 3.6），请确认离线包内 vendor/python 完整"
+}
+
+do_console_start() {
+    local act="$1" port="$2" pid newpid ip
+    prepare_console
+    pid="$(console_running_pid || true)"
+    if [ -n "$pid" ]; then
+        if [ "$act" = "restart" ]; then
+            info "停止旧进程（PID $pid）..."
+            kill "$pid" 2>/dev/null || true
+            for i in $(seq 1 25); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+            kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+            sleep 0.3
+            rm -f "$CONSOLE_PID_FILE"
+        else
+            info "release_console 已在运行（PID $pid），如需重启请用: bash appctl.sh --restart"
+            ip="$(hostname -I 2>/dev/null | awk '{print $1}')"; ip="${ip:-$(hostname -i 2>/dev/null | awk '{print $1}')}"; ip="${ip:-<服务器IP>}"
+            say "访问地址：http://${ip}:${port}/"
+            return 0
+        fi
+    fi
+    info "启动 release_console（端口 $port，服务端模式：本机执行、监听 0.0.0.0）..."
+    # RELEASE_CONSOLE_* 环境变量覆盖 console.json，确保部署在 86 上以服务端模式运行
+    nohup env RELEASE_CONSOLE_LOCAL_EXEC=1 RELEASE_CONSOLE_HOST=0.0.0.0 RELEASE_CONSOLE_PORT="$port" \
+        "$CONSOLE_PY_BIN" -u "$APP_DIR/server.py" --host 0.0.0.0 --port "$port" \
+        >> "$APP_DIR/logs/server.log" 2>&1 < /dev/null &
+    newpid=$!
+    echo "$newpid" > "$CONSOLE_PID_FILE"
+    for i in $(seq 1 20); do
+        if ! kill -0 "$newpid" 2>/dev/null; then break; fi
+        if command -v curl >/dev/null 2>&1 && curl --noproxy '*' -s -m 2 -o /dev/null "http://127.0.0.1:${port}/" 2>/dev/null; then
+            ip="$(hostname -I 2>/dev/null | awk '{print $1}')"; ip="${ip:-$(hostname -i 2>/dev/null | awk '{print $1}')}"; ip="${ip:-<服务器IP>}"
+            say "release_console 启动成功（PID $newpid）"
+            say "访问地址：http://${ip}:${port}/"
+            return 0
+        fi
+        sleep 0.5
+    done
+    if kill -0 "$newpid" 2>/dev/null; then
+        ip="$(hostname -I 2>/dev/null | awk '{print $1}')"; ip="${ip:-$(hostname -i 2>/dev/null | awk '{print $1}')}"; ip="${ip:-<服务器IP>}"
+        warn "已启动（PID $newpid）但首页暂未响应，请查看日志：bash appctl.sh --logs"
+        say "访问地址：http://${ip}:${port}/"
+        return 0
+    fi
+    rm -f "$CONSOLE_PID_FILE"
+    die "release_console 启动失败，请查看日志：bash appctl.sh --logs"
+}
+
+do_console_stop() {
+    local pid
+    pid="$(console_running_pid || true)"
+    if [ -z "$pid" ]; then
+        info "release_console 未运行"
+        rm -f "$CONSOLE_PID_FILE"
+        return 0
+    fi
+    info "停止 release_console（PID $pid）..."
+    kill "$pid" 2>/dev/null || true
+    for i in $(seq 1 25); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+    sleep 0.3
+    rm -f "$CONSOLE_PID_FILE"
+    say "release_console 已停止"
+}
+
+do_console_status() {
+    local pid
+    pid="$(console_running_pid || true)"
+    if [ -n "$pid" ]; then
+        say "状态：运行中（PID $pid，端口 $PORT）"
+        if command -v curl >/dev/null 2>&1; then
+            if curl --noproxy '*' -fsS -m 3 -o /dev/null "http://127.0.0.1:${PORT}/" 2>/dev/null; then
+                say "健康检查：OK  http://127.0.0.1:${PORT}/"
+            else
+                warn "健康检查：未响应 http://127.0.0.1:${PORT}/"
+            fi
+        fi
+    else
+        say "状态：未运行"
+    fi
+}
+
+do_console_logs() {
+    local n="${1:-100}"
+    if [ -f "$APP_DIR/logs/server.log" ]; then
+        say "=== 最近 $n 行日志：$APP_DIR/logs/server.log ==="
+        tail -n "$n" "$APP_DIR/logs/server.log"
+    else
+        info "日志文件还不存在：$APP_DIR/logs/server.log"
     fi
 }
 
@@ -614,12 +802,26 @@ prepare_gitcheck() {
 请确认离线包内 vendor/python 与 vendor/wheels 存在；或手动在 $APP_DIR 下创建 .venv 并安装 requirements.txt。"
 }
 
+# 等待 uvicorn 类服务就绪：进程存活且（若可用）健康检查响应，返回 0 表示就绪
+wait_uvicorn_ready() {
+    local pid="$1" port="$2" i=0
+    while [ "$i" -lt 20 ]; do
+        kill -0 "$pid" 2>/dev/null || return 1
+        if command -v curl >/dev/null 2>&1 && \
+           curl --noproxy '*' -fsS -m 2 "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.5; i=$((i + 1))
+    done
+    kill -0 "$pid" 2>/dev/null
+}
+
 gc_running_pid() {
     [ -f "$GC_PID_FILE" ] || return 1
     local pid
     pid="$(tr -dc '0-9' < "$GC_PID_FILE" 2>/dev/null)"
     [ -n "$pid" ] || return 1
-    if kill -0 "$pid" 2>/dev/null; then
+    if pid_alive "$pid" && pid_cmd_contains "$pid" "uvicorn" && pid_cwd_is_app "$pid"; then
         echo "$pid"; return 0
     fi
     return 1
@@ -635,6 +837,7 @@ do_gitcheck_start() {
             kill "$pid" 2>/dev/null || true
             for i in $(seq 1 25); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
             kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+            sleep 0.3
             rm -f "$GC_PID_FILE"
         else
             info "gk_git_check 已在运行（PID $pid），如需重启请用: bash appctl.sh --restart"
@@ -650,9 +853,9 @@ do_gitcheck_start() {
             >> "$APP_DIR/logs/web.out" 2>&1 &
         echo $! > "$GC_PID_FILE"
     )
-    sleep 2
+    sleep 0.5
     newpid="$(tr -dc '0-9' < "$GC_PID_FILE" 2>/dev/null)"
-    if [ -n "$newpid" ] && kill -0 "$newpid" 2>/dev/null; then
+    if [ -n "$newpid" ] && wait_uvicorn_ready "$newpid" "$port"; then
         ip="$(hostname -I 2>/dev/null | awk '{print $1}')"; ip="${ip:-$(hostname -i 2>/dev/null | awk '{print $1}')}"; ip="${ip:-<服务器IP>}"
         say "gk_git_check 启动成功（PID $newpid）"
         say "访问地址：http://${ip}:${port}/login"
@@ -676,6 +879,7 @@ do_gitcheck_stop() {
     for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
     if kill -0 "$pid" 2>/dev/null; then
         kill -9 "$pid" 2>/dev/null || true
+        sleep 0.3
     fi
     rm -f "$GC_PID_FILE"
     say "已停止"
@@ -688,7 +892,7 @@ do_gitcheck_status() {
     if [ -n "$pid" ]; then
         say "状态：运行中（PID $pid，端口 $PORT）"
         if command -v curl >/dev/null 2>&1; then
-            if curl -fsS -m 3 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+            if curl --noproxy '*' -fsS -m 3 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
                 say "健康检查：OK  http://127.0.0.1:${PORT}/healthz"
             else
                 warn "健康检查：未响应 http://127.0.0.1:${PORT}/healthz"
@@ -803,7 +1007,7 @@ gf_running_pid() {
     local pid
     pid="$(tr -dc '0-9' < "$GF_PID_FILE" 2>/dev/null)"
     [ -n "$pid" ] || return 1
-    if kill -0 "$pid" 2>/dev/null; then
+    if pid_alive "$pid" && pid_cmd_contains "$pid" "uvicorn" && pid_cwd_is_app "$pid"; then
         echo "$pid"; return 0
     fi
     return 1
@@ -819,6 +1023,7 @@ do_files_start() {
             kill "$pid" 2>/dev/null || true
             for i in $(seq 1 25); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
             kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+            sleep 0.3
             rm -f "$GF_PID_FILE"
         else
             info "gk_files 已在运行（PID $pid），如需重启请用: bash appctl.sh --restart"
@@ -834,15 +1039,15 @@ do_files_start() {
             >> "$APP_DIR/logs/web.out" 2>&1 &
         echo $! > "$GF_PID_FILE"
     )
-    sleep 2.5
+    sleep 0.5
     newpid="$(tr -dc '0-9' < "$GF_PID_FILE" 2>/dev/null)"
-    if [ -n "$newpid" ] && kill -0 "$newpid" 2>/dev/null; then
+    if [ -n "$newpid" ] && wait_uvicorn_ready "$newpid" "$port"; then
         ip="$(hostname -I 2>/dev/null | awk '{print $1}')"; ip="${ip:-$(hostname -i 2>/dev/null | awk '{print $1}')}"; ip="${ip:-<服务器IP>}"
         say "gk_files 启动成功（PID $newpid）"
         say "访问地址：http://${ip}:${port}/"
         if command -v curl >/dev/null 2>&1; then
             local hz
-            hz="$(curl -fsS -m 3 "http://127.0.0.1:${port}/healthz" 2>/dev/null || true)"
+            hz="$(curl --noproxy '*' -fsS -m 3 "http://127.0.0.1:${port}/healthz" 2>/dev/null || true)"
             [ -n "$hz" ] && say "健康检查：$hz"
         fi
     else
@@ -864,6 +1069,7 @@ do_files_stop() {
     for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
     if kill -0 "$pid" 2>/dev/null; then
         kill -9 "$pid" 2>/dev/null || true
+        sleep 0.3
     fi
     rm -f "$GF_PID_FILE"
     say "已停止"
@@ -877,7 +1083,7 @@ do_files_status() {
         say "状态：运行中（PID $pid，端口 $PORT）"
         if command -v curl >/dev/null 2>&1; then
             local hz
-            hz="$(curl -fsS -m 3 "http://127.0.0.1:${PORT}/healthz" 2>/dev/null || true)"
+            hz="$(curl --noproxy '*' -fsS -m 3 "http://127.0.0.1:${PORT}/healthz" 2>/dev/null || true)"
             if [ -n "$hz" ]; then
                 say "健康检查：$hz"
             else
@@ -993,7 +1199,7 @@ gt_running_pid() {
     local pid
     pid="$(tr -dc '0-9' < "$GT_PID_FILE" 2>/dev/null)"
     [ -n "$pid" ] || return 1
-    if kill -0 "$pid" 2>/dev/null; then
+    if pid_alive "$pid" && pid_cmd_contains "$pid" "uvicorn" && pid_cwd_is_app "$pid"; then
         echo "$pid"; return 0
     fi
     return 1
@@ -1009,6 +1215,7 @@ do_tools_start() {
             kill "$pid" 2>/dev/null || true
             for i in $(seq 1 25); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
             kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+            sleep 0.3
             rm -f "$GT_PID_FILE"
         else
             info "gk_tools 已在运行（PID $pid），如需重启请用: bash appctl.sh --restart"
@@ -1024,16 +1231,16 @@ do_tools_start() {
             >> "$APP_DIR/logs/web.out" 2>&1 &
         echo $! > "$GT_PID_FILE"
     )
-    sleep 2.5
+    sleep 0.5
     newpid="$(tr -dc '0-9' < "$GT_PID_FILE" 2>/dev/null)"
-    if [ -n "$newpid" ] && kill -0 "$newpid" 2>/dev/null; then
+    if [ -n "$newpid" ] && wait_uvicorn_ready "$newpid" "$port"; then
         ip="$(hostname -I 2>/dev/null | awk '{print $1}')"; ip="${ip:-$(hostname -i 2>/dev/null | awk '{print $1}')}"; ip="${ip:-<服务器IP>}"
         say "gk_tools 启动成功（PID $newpid）"
         say "访问地址：http://${ip}:${port}/login"
         say "默认账号信息请查看项目 README（不在脚本中保存明文密码）"
         if command -v curl >/dev/null 2>&1; then
             local hz
-            hz="$(curl -fsS -m 3 "http://127.0.0.1:${port}/healthz" 2>/dev/null || true)"
+            hz="$(curl --noproxy '*' -fsS -m 3 "http://127.0.0.1:${port}/healthz" 2>/dev/null || true)"
             [ -n "$hz" ] && say "健康检查：$hz"
         fi
     else
@@ -1055,6 +1262,7 @@ do_tools_stop() {
     for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
     if kill -0 "$pid" 2>/dev/null; then
         kill -9 "$pid" 2>/dev/null || true
+        sleep 0.3
     fi
     rm -f "$GT_PID_FILE"
     say "已停止"
@@ -1068,7 +1276,7 @@ do_tools_status() {
         say "状态：运行中（PID $pid，端口 $PORT）"
         if command -v curl >/dev/null 2>&1; then
             local hz
-            hz="$(curl -fsS -m 3 "http://127.0.0.1:${PORT}/healthz" 2>/dev/null || true)"
+            hz="$(curl --noproxy '*' -fsS -m 3 "http://127.0.0.1:${PORT}/healthz" 2>/dev/null || true)"
             if [ -n "$hz" ]; then
                 say "健康检查：$hz"
             else
@@ -1125,6 +1333,9 @@ do_start_or_restart() {
         gk_tools)
             do_tools_start "$act" "$port"
             ;;
+        release_console)
+            do_console_start "$act" "$port"
+            ;;
     esac
 }
 
@@ -1137,6 +1348,7 @@ do_stop() {
         gk_git_check)      do_gitcheck_stop ;;
         gk_files)          do_files_stop ;;
         gk_tools)          do_tools_stop ;;
+        release_console)   do_console_stop ;;
     esac
 }
 
@@ -1149,6 +1361,7 @@ do_status() {
         gk_git_check)      do_gitcheck_status ;;
         gk_files)          do_files_status ;;
         gk_tools)          do_tools_status ;;
+        release_console)   do_console_status ;;
     esac
 }
 
@@ -1196,6 +1409,41 @@ do_logs() {
         gk_tools)
             do_tools_logs "$n"
             ;;
+        release_console)
+            do_console_logs "$n"
+            ;;
+    esac
+}
+
+
+# 统一判断某项目的服务是否正在运行（供 --start --port N 时自动切换为重启）
+service_running() {
+    case "$KIND" in
+        db_diff)
+            local pid=""
+            [ -f "$APP_DIR/data/service.pid" ] && pid="$(tr -dc '0-9' < "$APP_DIR/data/service.pid" 2>/dev/null)"
+            pid_alive "$pid" && pid_cmd_contains "$pid" "app.py"
+            ;;
+        analyze_scheduler)
+            local pid="" f
+            for f in "$APP_DIR/run/web.pid" "$APP_DIR/run/scheduler.pid"; do
+                [ -f "$f" ] || continue
+                pid="$(tr -dc '0-9' < "$f" 2>/dev/null)"
+                if pid_alive "$pid"; then return 0; fi
+            done
+            return 1
+            ;;
+        db_monitor_dsh)
+            local pid=""
+            [ -f "$APP_DIR/monitor.pid" ] && pid="$(tr -dc '0-9' < "$APP_DIR/monitor.pid" 2>/dev/null)"
+            pid_alive "$pid" && pid_cwd_is_app "$pid"
+            ;;
+        gk_url)           [ -n "$(url_running_pid || true)" ] ;;
+        gk_git_check)     [ -n "$(gc_running_pid || true)" ] ;;
+        gk_files)         [ -n "$(gf_running_pid || true)" ] ;;
+        gk_tools)         [ -n "$(gt_running_pid || true)" ] ;;
+        release_console)  [ -n "$(console_running_pid || true)" ] ;;
+        *)                return 1 ;;
     esac
 }
 
@@ -1206,6 +1454,11 @@ PORT="$(resolve_port)"
 # 只有 start/restart（或单独 --port）才持久化新端口
 if [ "$PORT_GIVEN" -eq 1 ]; then
     if [ "$ACTION" = "start" ] || [ "$ACTION" = "restart" ]; then
+        # 服务已在运行时 `--start --port N` 按重启处理，避免「端口已改但旧进程仍在旧端口」
+        if [ "$ACTION" = "start" ] && service_running; then
+            info "服务正在运行，--start --port 将按重启处理"
+            ACTION="restart"
+        fi
         save_port "$PORT_ARG"
         PORT="$PORT_ARG"
         info "已指定并保存端口：$PORT"

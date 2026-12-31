@@ -52,6 +52,9 @@ gitignore 文件，脚本内不保存任何密码），或通过环境变量传�
   #   .venv/、data/、logs/、run/、.env、config/ 等运行期目录完全不受影响
   python3 upload_offline.py --project gk_tools --target 86 --fast
 
+  # 源码同步并删除远端多余旧文件（谨慎使用；运行期目录/敏感文件受 exclude 保护）
+  python3 upload_offline.py --project gk_tools --target 86 --sync --prune --restart
+
   # 只同步源码不重启 / 只重启不同步
   python3 upload_offline.py --project gk_tools --target 86 --sync
   python3 upload_offline.py --project gk_tools --target 86 --restart
@@ -92,15 +95,21 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 ROOT = Path(__file__).resolve().parent
-PROJECT_NAMES = ("db_diff", "analyze_scheduler", "db_monitor_dsh", "gk_url", "gk_git_check", "gk_files", "gk_tools")
+# 受管项目清单（必须与下方 PROJECTS 的 key 完全一致；新增项目时两处一起改）
+PROJECT_NAMES = ("db_diff", "analyze_scheduler", "db_monitor_dsh", "gk_url",
+                 "gk_git_check", "gk_files", "gk_tools", "release_console")
 
 
 def _detect_workspace() -> Tuple[Path, Optional[str]]:
-    """脚本既可放在 02.ai_project 根目录，也可拷贝到 3 个项目目录同步使用。"""
+    """脚本既可放在 02.ai_project 根目录，也可拷贝到各受管项目目录同步使用。
+    先按「当前目录名是否受管项目」判断（支持任意一个项目目录，含 release_console），
+    再按「根目录下是否同时存在多个受管项目目录」兜底。"""
+    if ROOT.name in PROJECT_NAMES and not all((ROOT / name).is_dir() for name in PROJECT_NAMES):
+        return ROOT.parent, ROOT.name
     if all((ROOT / name).is_dir() for name in PROJECT_NAMES):
         return ROOT, None
-    if ROOT.name in PROJECT_NAMES:
-        return ROOT.parent, ROOT.name
+    if any((ROOT / name).is_dir() for name in PROJECT_NAMES):
+        return ROOT, None
     return ROOT, None
 
 
@@ -142,6 +151,11 @@ PROJECTS: Dict[str, Dict[str, object]] = {
         "prefix": "",
         "ports": {"86": 8012, "50": 8012},
     },
+    "release_console": {
+        "label": "release_console 86 服务统一管理台",
+        "prefix": "",
+        "ports": {"86": 8899, "50": 8899},
+    },
 }
 ARCHES = ("x86_64", "aarch64")
 
@@ -156,20 +170,26 @@ SYNC_PATHS: Dict[str, List[str]] = {
     "analyze_scheduler": ["analyzer.py", "apply_sampling.py", "auth.py", "db.py", "ds_conn.py",
                           "envfile.py", "freq.py", "jdbc_bridge.py", "scheduler.py", "settings.py",
                           "web.py", "templates", "jdbc", "init.sql", "requirements.txt", "README.md",
-                          "appctl.sh", "platformctl.sh"],
+                          "appctl.sh", "platformctl.sh",
+                          # deploy/ 只同步运行期脚本与迁移目录，绝不同步 deploy/offline（数 GB 构建产物）
+                          "deploy/analyze_bgctl.sh", "deploy/install_offline.sh",
+                          "deploy/restart_service.sh", "deploy/migrations"],
     "db_monitor_dsh": ["app.py", "dbmon.py", "dbmon.sh", "monitorctl.sh", "install_linux.sh",
-                       "lib", "monitor", "web", "INIT.SQL", "README.md", "appctl.sh"],
-    "gk_url": ["gk_url.py", "tickets.py", "auth.py", "README.md", "web", "appctl.sh"],
+                       "start_monitor.sh", "lib", "monitor", "web", "INIT.SQL", "README.md", "appctl.sh"],
+    "gk_url": ["gk_url.py", "tickets.py", "auth.py", "README.md", "web", "vendor/pymysql", "appctl.sh"],
     "gk_git_check": ["app", "scripts", "docs/REQUIREMENTS.md", "requirements.txt", "README.md", "appctl.sh"],
     "gk_files": ["app", "scripts", "docs", "INIT.SQL", "requirements.txt", "README.md", ".env.example", "appctl.sh"],
     "gk_tools": ["app", "scripts", "INIT.SQL", "requirements.txt", "README.md", ".env.example", "appctl.sh"],
+    # release_console：不同步 console.json（86 现场配置/自动登记的服务保留不动），只同步代码
+    "release_console": ["server.py", "start.sh", "static", "README.md", "console.server.json", "appctl.sh",
+                        "pack_offline.py", "upload_offline.py"],
 }
 
 # 这些路径在本地存在也不传输到远端（运行期/敏感/本地产物）
 SYNC_EXCLUDES: List[str] = [
     "__pycache__/", "*.pyc", "*.pyo", "*.log", "*.pid", "*.swp",
     ".DS_Store", "._*", ".git/", ".venv/", "venv/", "node_modules/",
-    "data/", "logs/", "run/", "dist/", "offline_packages/", "backups/",
+    "data/", "logs/", "run/", "config/", "dist/", "offline_packages/", "backups/",
     ".env", ".env.bak*", ".env.local", ".session_secret",
     "*.bak", "*.bak.*", "*.sqlite3", "*.sqlite3-*", "deploy_secrets*",
 ]
@@ -350,10 +370,16 @@ def run_local(cmd: List[str], info: Dict[str, object], what: str, timeout: int =
     raise UploadError(last_err)
 
 
-def run_remote(info: Dict[str, object], remote_cmd: str, what: str, timeout: int = 300) -> str:
+def run_remote(info: Dict[str, object], remote_cmd: str, what: str, timeout: int = 300,
+               check: bool = True) -> str:
     target = f"{info['user']}@{info['host']}"
     cmd = ["ssh", *ssh_options(info), target, remote_cmd]
-    return run_local(cmd, info, what, timeout=timeout)
+    if check:
+        return run_local(cmd, info, what, timeout=timeout)
+    try:
+        return run_local(cmd, info, what, timeout=timeout)
+    except UploadError as exc:
+        return f"[状态检查失败] {exc}"
 
 
 def upload_one(info: Dict[str, object], local_file: Path, stage_dir: str) -> str:
@@ -494,13 +520,25 @@ def _parse_rsync_changes(text: str) -> List[str]:
         if len(parts) != 2:
             continue
         flag = parts[0]
-        if flag[:2] in ("<f", ">f", "<L", ">L") or flag.startswith("c"):
+        if flag[:2] in ("<f", ">f", "<L", ">L") or flag.startswith("c") or flag.startswith("*deleting"):
             changed.append(parts[1].strip())
     return changed
 
 
-def sync_one(info: Dict[str, object], project: str, install_root: str, dry_run: bool = False) -> int:
-    """用 rsync 增量同步项目源码到远端安装目录，返回本次变更文件数。"""
+def sync_one(info: Dict[str, object], project: str, install_root: str,
+             dry_run: bool = False, prune: bool = False) -> int:
+    """用 rsync 增量同步项目源码到远端安装目录，返回本次变更文件数。
+
+    实现要点：
+      - 以项目目录为 cwd，使用相对路径 + rsync -R(--relative)：
+        这样 `docs/REQUIREMENTS.md`、`deploy/analyze_bgctl.sh` 等嵌套路径文件
+        在远端仍保持原目录层级（不加 -R 会被 rsync 平铺到项目根目录，是历史 BUG）。
+      - 不带 --delete；仅当显式传 prune=True(--prune) 时才删除远端多余文件，
+        且 SYNC_EXCLUDES 里的运行期目录/敏感文件（data/、logs/、.env、vendor/、.venv 等）
+        在接收端受 exclude 保护，不会被删除。
+      - 远端运行期目录（vendor/、.venv/、data/、logs/、run/、.env、config/ 等）不参与同步，
+        但 SYNC_PATHS 中明确列出的源码/脚本文件会同步。
+    """
     if not shutil.which("rsync"):
         raise UploadError("本机未安装 rsync，请先安装（macOS 自带 / brew install rsync）")
     pdir = WORKSPACE / project
@@ -512,7 +550,7 @@ def sync_one(info: Dict[str, object], project: str, install_root: str, dry_run: 
     for rel in rels:
         p = pdir / rel
         if p.exists():
-            sources.append(str(p))
+            sources.append(rel)
         else:
             missing.append(rel)
     if not sources:
@@ -523,7 +561,7 @@ def sync_one(info: Dict[str, object], project: str, install_root: str, dry_run: 
     if missing:
         say(f"       [跳过] 本地不存在的同步项：{', '.join(missing)}")
     if dry_run:
-        say(f"  [预览] rsync -rltpz（增量） {len(sources)} 个源码路径 → {target}")
+        say(f"  [预览] rsync -rltpzR{' --delete' if prune else ''}（增量） {len(sources)} 个源码路径 → {target}")
         for rel in rels:
             if rel not in missing:
                 say(f"          + {rel}")
@@ -531,7 +569,10 @@ def sync_one(info: Dict[str, object], project: str, install_root: str, dry_run: 
 
     run_remote(info, f"mkdir -p {shlex.quote(project_dir)}", "创建远端目录")
 
-    cmd: List[str] = ["rsync", "-rltpz", "--omit-dir-times", "--itemize-changes"]
+    flags = "-rltpzR"
+    cmd: List[str] = ["rsync", flags, "--omit-dir-times", "--itemize-changes"]
+    if prune:
+        cmd.append("--delete")
     for pat in SYNC_EXCLUDES:
         cmd.append(f"--exclude={pat}")
     cmd.append(f"-e{_rsync_ssh_e(info)}")
@@ -543,7 +584,7 @@ def sync_one(info: Dict[str, object], project: str, install_root: str, dry_run: 
     for attempt in range(2):
         try:
             proc = subprocess.run(
-                full, env=env, stdin=subprocess.DEVNULL,
+                full, env=env, cwd=str(pdir), stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=900,
             )
         except subprocess.TimeoutExpired as exc:
@@ -610,7 +651,7 @@ def restart_one(info: Dict[str, object], project: str, install_root: str, port: 
     st = run_remote(
         info,
         f"cd {shlex.quote(project_dir)} && bash appctl.sh --status",
-        f"检查 {project} 状态", timeout=60,
+        f"检查 {project} 状态", timeout=60, check=False,
     )
     for line in (st or "").splitlines()[-12:]:
         say(f"       {line}")
@@ -660,6 +701,7 @@ def build_parser() -> argparse.ArgumentParser:
     data/、logs/、run/、config/、.env、PACKAGE_INFO.txt 等运行期文件，也不需要先打包离线包。
   - --restart：远端执行 bash appctl.sh --restart --port N 并输出状态；可单独用。
   - --fast：等价于 --sync --restart。
+  - --prune：配合 --sync/--fast 启用 rsync --delete，清理远端已删除的源码文件（exclude 保护的运行期目录不受影响）。
   - 完整离线包模式：86 使用 x86_64 离线包，50（麒麟）使用 aarch64 离线包，自动匹配；
     默认上传到远端 /opt/offline_packages 并做 sha256 校验；--deploy 仅解压到 /opt/<项目>，不启动。
   - --port N 可覆盖启动端口（默认用项目默认端口：gk_tools=8012 等）。
@@ -667,12 +709,12 @@ def build_parser() -> argparse.ArgumentParser:
 """
     ap = argparse.ArgumentParser(
         prog="upload_offline.py",
-        description="db_diff / analyze_scheduler / db_monitor_dsh / gk_url / gk_git_check / gk_files / gk_tools 统一离线包上传（内部维护用）",
+        description="db_diff / analyze_scheduler / db_monitor_dsh / gk_url / gk_git_check / gk_files / gk_tools / release_console 统一离线包上传与 rsync 快速发布（内部维护用）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=epilog,
     )
     ap.add_argument("--project", default=default_project,
-                    help=f"项目：默认 {default_project}；all / db_diff / analyze_scheduler / db_monitor_dsh / gk_url / gk_git_check / gk_files / gk_tools，支持逗号分隔")
+                    help=f"项目：默认 {default_project}；all / {', '.join(PROJECTS)}，支持逗号分隔")
     ap.add_argument("--target", default="all",
                     help="目标服务器：all（默认 86+50）/ 86 / 50，支持逗号分隔")
     ap.add_argument("--arch", default="auto", choices=("auto", "x86_64", "aarch64"),
@@ -691,6 +733,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="用 rsync 增量同步源码到远端 /opt/<项目>（替代离线包上传/解压，只传改动的文件）")
     ap.add_argument("--restart", action="store_true",
                     help="部署/同步后在远端执行 bash appctl.sh --restart --port N 并输出状态；可单独使用")
+    ap.add_argument("--prune", action="store_true",
+                    help="配合 --sync/--fast 使用：启用 rsync --delete 删除远端多余源码文件（运行期目录/敏感文件受 exclude 保护，不会被删）")
     ap.add_argument("--fast", action="store_true",
                     help="快速发布：等价于 --sync --restart（推荐日常改代码后使用）")
     ap.add_argument("--dry-run", action="store_true", help="只显示将执行的操作，不连接服务器")
@@ -710,7 +754,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.sync and args.deploy:
             raise UploadError("--sync 与 --deploy 不能同时使用：--sync 是 rsync 增量源码同步，--deploy 是离线包解压部署")
         targets = selected_items(args.target, ("86", "50"), "目标服务器")
-        projects = selected_items(args.project, PROJECT_NAMES, "项目")
+        projects = selected_items(args.project, tuple(PROJECTS), "项目")
         if args.list_targets:
             print_help_targets(targets)
             return 0
@@ -770,10 +814,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             say(f"[目标 {t}] {info['label']}")
             if not info.get("password"):
                 say("  [提示] 未配置密码，将尝试 SSH 密钥免密登录")
+            target_broken = False
             for p in projects:
+                if target_broken:
+                    errors.append(f"{t}/{p}: 跳过（前面项目已出现目标连接/认证错误）")
+                    continue
                 try:
                     if args.sync:
-                        sync_one(info, p, args.install_root.rstrip("/") or "/", dry_run=args.dry_run)
+                        sync_one(info, p, args.install_root.rstrip("/") or "/",
+                                 dry_run=args.dry_run, prune=args.prune)
                         synced += 1
                         if args.restart:
                             restart_one(info, p, args.install_root.rstrip("/") or "/",
@@ -801,9 +850,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                                     args.port or project_port(p, t), dry_run=args.dry_run)
                         restarted += 1
                 except Exception as exc:
-                    errors.append(f"{t}/{p}: {exc}")
-                    say(f"[失败] {t}/{p}: {exc}")
-                    break
+                    msg = str(exc)
+                    errors.append(f"{t}/{p}: {msg}")
+                    say(f"[失败] {t}/{p}: {msg}")
+                    low = msg.lower()
+                    if any(k in low for k in (
+                        "connection", "timed out", "timeout", "permission denied",
+                        "no route", "could not resolve", "connection refused",
+                        "connection reset", "sshpass", "host key",
+                    )):
+                        target_broken = True
+                    # 单个项目的失败不阻断同目标下其他项目的发布
 
         say("")
         say("=" * 68)
@@ -821,7 +878,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             say("=" * 68)
             return 1
         if args.sync:
-            say(f"[✓] 快速发布完成：{synced} 个项目已增量同步" + (f"，{restarted} 个服务已重启" if args.restart else ""))
+            say(f"[✓] 增量同步完成：{synced} 个项目已同步" + (f"，{restarted} 个服务已重启" if args.restart else ""))
         else:
             say(f"[✓] 上传完成：{uploaded} 个离线包"
                 + (f"，已解压 {deployed} 个项目目录" if args.deploy else "")
