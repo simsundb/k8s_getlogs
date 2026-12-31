@@ -33,6 +33,7 @@
 #   gk_files           86:8007                   50:8007
 #   gk_tools           86:8012                   50:8012
 #   release_console    86:8899                   50:8899
+#   gauss_check        86:8003                   50:8005（原 04.巡检，Java Web，部署目录 /opt/gauss_check）
 #
 # 手动拷贝（本脚本不负责上传，由你自行 scp / 拷贝离线包）：
 #   db_diff 包（根目录解压）：
@@ -142,7 +143,9 @@ fi
 # 自动识别项目类型
 # -----------------------------------------------------------------------------
 detect_project() {
-    if [ -d "$APP_DIR/dbdiff" ] && [ -f "$APP_DIR/app.py" ] && [ -f "$APP_DIR/db_diff_ctl.sh" ]; then
+    if [ -f "$APP_DIR/GaussCheckWeb.java" ] && [ -f "$APP_DIR/start_web.sh" ] && [ -d "$APP_DIR/web" ]; then
+        KIND="gauss_check"
+    elif [ -d "$APP_DIR/dbdiff" ] && [ -f "$APP_DIR/app.py" ] && [ -f "$APP_DIR/db_diff_ctl.sh" ]; then
         KIND="db_diff"
     elif [ -f "$APP_DIR/scheduler.py" ] && [ -f "$APP_DIR/platformctl.sh" ] && [ -f "$APP_DIR/deploy/analyze_bgctl.sh" ]; then
         KIND="analyze_scheduler"
@@ -244,6 +247,12 @@ resolve_port() {
             fi
             fallback=8899
             ;;
+        gauss_check)
+            if [ -f "$APP_DIR/run/port" ]; then
+                p="$(tr -dc '0-9' < "$APP_DIR/run/port" 2>/dev/null)"
+            fi
+            fallback=8003
+            ;;
     esac
     if [ -z "$p" ] && [ -f "$APP_DIR/PACKAGE_INFO.txt" ]; then
         p="$(grep -E '^DEFAULT_PORT=' "$APP_DIR/PACKAGE_INFO.txt" 2>/dev/null | tail -1 | cut -d= -f2 | tr -dc '0-9')"
@@ -313,6 +322,10 @@ save_port() {
             printf '%s\n' "$p" > "$APP_DIR/run/port" 2>/dev/null || true
             ;;
         release_console)
+            mkdir -p "$APP_DIR/run" "$APP_DIR/logs"
+            printf '%s\n' "$p" > "$APP_DIR/run/port" 2>/dev/null || true
+            ;;
+        gauss_check)
             mkdir -p "$APP_DIR/run" "$APP_DIR/logs"
             printf '%s\n' "$p" > "$APP_DIR/run/port" 2>/dev/null || true
             ;;
@@ -677,7 +690,7 @@ do_console_start() {
     echo "$newpid" > "$CONSOLE_PID_FILE"
     for i in $(seq 1 20); do
         if ! kill -0 "$newpid" 2>/dev/null; then break; fi
-        if command -v curl >/dev/null 2>&1 && curl --noproxy '*' -s -m 2 -o /dev/null "http://127.0.0.1:${port}/" 2>/dev/null; then
+        if command -v curl >/dev/null 2>&1 && curl --noproxy '*' -fsS -m 2 "http://127.0.0.1:${port}/healthz" 2>/dev/null | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'; then
             ip="$(hostname -I 2>/dev/null | awk '{print $1}')"; ip="${ip:-$(hostname -i 2>/dev/null | awk '{print $1}')}"; ip="${ip:-<服务器IP>}"
             say "release_console 启动成功（PID $newpid）"
             say "访问地址：http://${ip}:${port}/"
@@ -718,10 +731,10 @@ do_console_status() {
     if [ -n "$pid" ]; then
         say "状态：运行中（PID $pid，端口 $PORT）"
         if command -v curl >/dev/null 2>&1; then
-            if curl --noproxy '*' -fsS -m 3 -o /dev/null "http://127.0.0.1:${PORT}/" 2>/dev/null; then
-                say "健康检查：OK  http://127.0.0.1:${PORT}/"
+            if curl --noproxy '*' -fsS -m 3 "http://127.0.0.1:${PORT}/healthz" 2>/dev/null | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+                say "健康检查：OK  http://127.0.0.1:${PORT}/healthz"
             else
-                warn "健康检查：未响应 http://127.0.0.1:${PORT}/"
+                warn "健康检查：未响应 http://127.0.0.1:${PORT}/healthz"
             fi
         fi
     else
@@ -1303,6 +1316,141 @@ do_tools_logs() {
 }
 
 # -----------------------------------------------------------------------------
+# gauss_check（原 04.巡检，仓库 simsundb/checksql；GaussDB 数据库巡检 Web 版，Java）：统一 appctl 管理
+#   目录 /opt/gauss_check；启动脚本 start_web.sh（优先 javac 编译，无 javac 用 .build/ 预编译 class）
+#   端口持久化 run/port，PID run/gauss_check.pid，日志 logs/web.log
+#   兼容旧版遗留的 web.pid / web.log（首次接管时会自动识别旧进程）
+# -----------------------------------------------------------------------------
+GS_PID_FILE="$APP_DIR/run/gauss_check.pid"
+
+gs_running_pid() {
+    local pidf pid
+    for pidf in "$GS_PID_FILE" "$APP_DIR/web.pid"; do
+        [ -f "$pidf" ] || continue
+        pid="$(tr -dc '0-9' < "$pidf" 2>/dev/null)"
+        [ -n "$pid" ] || continue
+        if pid_alive "$pid" && pid_cmd_contains "$pid" "GaussCheckWeb" && pid_cwd_is_app "$pid"; then
+            echo "$pid"
+            return 0
+        fi
+    done
+    return 1
+}
+
+prepare_gauss_check() {
+    mkdir -p "$APP_DIR/run" "$APP_DIR/logs" "$APP_DIR/data" 2>/dev/null || true
+    GS_PID_FILE="$APP_DIR/run/gauss_check.pid"
+    chmod +x "$APP_DIR/start_web.sh" 2>/dev/null || true
+    if ! command -v java >/dev/null 2>&1; then
+        die "未找到 java 命令（需要 JDK/JRE 8+），请先安装并配置 PATH"
+    fi
+    if [ ! -f "$APP_DIR/web/index.html" ]; then
+        die "缺少 $APP_DIR/web/index.html，离线包或目录不完整"
+    fi
+    if [ ! -f "$APP_DIR/.build/GaussCheckWeb.class" ] && ! command -v javac >/dev/null 2>&1; then
+        die "既无 .build/GaussCheckWeb.class 预编译 class，也没有 javac 可用于编译，无法启动"
+    fi
+}
+
+do_gauss_start() {
+    local act="$1" port="$2" pid newpid ip i health=0
+    prepare_gauss_check
+    pid="$(gs_running_pid || true)"
+    if [ -n "$pid" ]; then
+        if [ "$act" = "restart" ]; then
+            info "停止旧进程（PID $pid）..."
+            kill "$pid" 2>/dev/null || true
+            for i in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+            kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+            sleep 0.3
+            rm -f "$GS_PID_FILE" "$APP_DIR/web.pid"
+        else
+            info "gauss_check 已在运行（PID $pid），如需重启请用: bash appctl.sh --restart"
+            ip="$(hostname -I 2>/dev/null | awk '{print $1}')"; ip="${ip:-$(hostname -i 2>/dev/null | awk '{print $1}')}"; ip="${ip:-<服务器IP>}"
+            say "访问地址：http://${ip}:${port}/"
+            return 0
+        fi
+    fi
+    info "启动 gauss_check（端口 $port）..."
+    (
+        cd "$APP_DIR" || exit 1
+        nohup bash "$APP_DIR/start_web.sh" "$port" >> "$APP_DIR/logs/web.log" 2>&1 < /dev/null &
+        echo $! > "$GS_PID_FILE"
+    )
+    sleep 0.5
+    newpid="$(tr -dc '0-9' < "$GS_PID_FILE" 2>/dev/null)"
+    # 首次启动可能触发 javac 编译，最多等待 20 秒
+    for i in $(seq 1 40); do
+        kill -0 "$newpid" 2>/dev/null || break
+        if command -v curl >/dev/null 2>&1 && \
+           (curl --noproxy '*' -fsS -m 2 "http://127.0.0.1:${port}/healthz" 2>/dev/null | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"' || \
+            curl --noproxy '*' -fsS -m 2 -o /dev/null "http://127.0.0.1:${port}/" 2>/dev/null); then
+            health=1
+            break
+        fi
+        sleep 0.5
+    done
+    if [ -n "$newpid" ] && kill -0 "$newpid" 2>/dev/null; then
+        ip="$(hostname -I 2>/dev/null | awk '{print $1}')"; ip="${ip:-$(hostname -i 2>/dev/null | awk '{print $1}')}"; ip="${ip:-<服务器IP>}"
+        say "gauss_check 启动成功（PID $newpid）"
+        say "访问地址：http://${ip}:${port}/"
+        [ "$health" -eq 1 ] && say "健康检查：OK  http://127.0.0.1:${port}/healthz" || warn "已启动但健康检查暂未响应，请查看日志：bash appctl.sh --logs"
+    else
+        rm -f "$GS_PID_FILE"
+        die "gauss_check 启动失败，请查看日志：bash appctl.sh --logs"
+    fi
+}
+
+do_gauss_stop() {
+    local pid
+    pid="$(gs_running_pid || true)"
+    if [ -z "$pid" ]; then
+        info "gauss_check 未运行"
+        rm -f "$GS_PID_FILE" "$APP_DIR/web.pid"
+        return 0
+    fi
+    info "停止 gauss_check（PID $pid）..."
+    kill "$pid" 2>/dev/null || true
+    for i in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -9 "$pid" 2>/dev/null || true
+        sleep 0.3
+    fi
+    rm -f "$GS_PID_FILE" "$APP_DIR/web.pid"
+    say "gauss_check 已停止"
+}
+
+do_gauss_status() {
+    local pid
+    pid="$(gs_running_pid || true)"
+    if [ -n "$pid" ]; then
+        say "状态：运行中（PID $pid，端口 $PORT）"
+        if command -v curl >/dev/null 2>&1; then
+            if curl --noproxy '*' -fsS -m 3 "http://127.0.0.1:${PORT}/healthz" 2>/dev/null | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+                say "健康检查：OK  http://127.0.0.1:${PORT}/healthz"
+            else
+                warn "健康检查：未响应 http://127.0.0.1:${PORT}/healthz"
+            fi
+        fi
+    else
+        say "状态：未运行"
+    fi
+}
+
+do_gauss_logs() {
+    local n="${1:-100}"
+    if [ -f "$APP_DIR/logs/web.log" ]; then
+        say "=== 最近 $n 行日志：$APP_DIR/logs/web.log ==="
+        tail -n "$n" "$APP_DIR/logs/web.log"
+    elif [ -f "$APP_DIR/web.log" ]; then
+        say "=== 最近 $n 行日志：$APP_DIR/web.log（旧版日志） ==="
+        tail -n "$n" "$APP_DIR/web.log"
+    else
+        info "日志文件还不存在：$APP_DIR/logs/web.log"
+    fi
+}
+
+# -----------------------------------------------------------------------------
 # 执行操作
 # -----------------------------------------------------------------------------
 do_start_or_restart() {
@@ -1336,6 +1484,9 @@ do_start_or_restart() {
         release_console)
             do_console_start "$act" "$port"
             ;;
+        gauss_check)
+            do_gauss_start "$act" "$port"
+            ;;
     esac
 }
 
@@ -1349,6 +1500,7 @@ do_stop() {
         gk_files)          do_files_stop ;;
         gk_tools)          do_tools_stop ;;
         release_console)   do_console_stop ;;
+        gauss_check)       do_gauss_stop ;;
     esac
 }
 
@@ -1362,6 +1514,7 @@ do_status() {
         gk_files)          do_files_status ;;
         gk_tools)          do_tools_status ;;
         release_console)   do_console_status ;;
+        gauss_check)       do_gauss_status ;;
     esac
 }
 
@@ -1412,6 +1565,9 @@ do_logs() {
         release_console)
             do_console_logs "$n"
             ;;
+        gauss_check)
+            do_gauss_logs "$n"
+            ;;
     esac
 }
 
@@ -1443,6 +1599,7 @@ service_running() {
         gk_files)         [ -n "$(gf_running_pid || true)" ] ;;
         gk_tools)         [ -n "$(gt_running_pid || true)" ] ;;
         release_console)  [ -n "$(console_running_pid || true)" ] ;;
+        gauss_check)      [ -n "$(gs_running_pid || true)" ] ;;
         *)                return 1 ;;
     esac
 }

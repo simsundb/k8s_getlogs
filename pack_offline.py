@@ -110,7 +110,7 @@ APPCTL = ROOT / "appctl.sh"
 DEFAULT_OUT = ROOT / "offline_packages"
 # 受管项目清单（必须与下方 PROJECTS 的 key 完全一致；新增项目时两处一起改）
 PROJECT_NAMES = ("db_diff", "analyze_scheduler", "db_monitor_dsh", "gk_url",
-                 "gk_git_check", "gk_files", "gk_tools", "release_console")
+                 "gk_git_check", "gk_files", "gk_tools", "release_console", "gauss_check")
 
 
 def _detect_workspace() -> Tuple[Path, Optional[str]]:
@@ -170,6 +170,11 @@ PROJECTS: Dict[str, Dict[str, object]] = {
     "release_console": {
         "label": "release_console 86 服务统一管理台",
         "dir": WORKSPACE / "release_console",
+        "prefix": "",
+    },
+    "gauss_check": {
+        "label": "gauss_check 数据库巡检 Web（原 04.巡检，仓库 simsundb/checksql）",
+        "dir": WORKSPACE / "gauss_check",
         "prefix": "",
     },
 }
@@ -838,6 +843,78 @@ def _build_gk_tools_package(pdir: Path, arch: str, out_dir: Optional[Path] = Non
     return pkg
 
 
+def _build_gauss_check_package(pdir: Path, arch: str, out_dir: Optional[Path] = None) -> Path:
+    """gauss_check（原 04.巡检，仓库 simsundb/checksql）离线包：GaussDB 巡检 Web 版（Java）。
+    包含源码、web/、query/、lib/ 依赖 jar、config.yaml、start_web.sh 与预编译 .build/（若存在），
+    不包含敏感配置 db-config.json / db.properties（含明文密码，需人工放到服务器目录）。"""
+    dist = pdir / "dist"
+    dist.mkdir(parents=True, exist_ok=True)
+    pkg = dist / f"gauss_check-linux-{arch}-offline.raw.tar.gz"
+    if pkg.exists():
+        pkg.unlink()
+    for rel in ("GaussCheckWeb.java", "start_web.sh", "config.yaml", "web/index.html"):
+        if not (pdir / rel).is_file():
+            raise RuntimeError(f"gauss_check 缺少文件：{pdir / rel}")
+
+    SENSITIVE = {"db-config.json", "db.properties"}
+
+    def _skip(rel: str) -> bool:
+        base = rel.rsplit("/", 1)[-1]
+        if base in (".DS_Store", "__pycache__", ".git") or base.startswith("._"):
+            return True
+        if base in SENSITIVE or base.startswith(".db-config-"):
+            return True
+        if base.endswith((".pyc", ".log", ".pid", ".xlsx", ".tmp")):
+            return True
+        if "/.git/" in f"/{rel}/" or rel.startswith((".git/", "data/", "logs/", "run/", "dist/")):
+            return True
+        return False
+
+    with tarfile.open(pkg, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+        def add_file(src: Path, arc: str) -> None:
+            if _skip(arc):
+                return
+            ti = tf.gettarinfo(str(src), arcname=arc)
+            ti.uid = ti.gid = 0; ti.uname = ti.gname = "root"
+            with open(src, "rb") as fh:
+                tf.addfile(ti, fh)
+
+        for rel in ("GaussCheckWeb.java", "GaussCheck.java", "start_web.sh", "config.yaml",
+                    "README.md", "partkey_check.sql"):
+            if (pdir / rel).is_file():
+                add_file(pdir / rel, rel)
+        for d in ("web", "query", "lib", ".build", "tools"):
+            dpath = pdir / d
+            if not dpath.is_dir():
+                continue
+            for child in sorted(dpath.rglob("*")):
+                if child.is_dir():
+                    continue
+                rel = f"{d}/{child.relative_to(dpath).as_posix()}"
+                if d == ".build" and not rel.endswith(".class"):
+                    continue
+                if d == "tools" and (not rel.endswith(".py") and not rel.startswith("tools/")):
+                    continue
+                if d == "tools" and (rel.startswith("tools/verify_out/") or not rel.endswith(".py")):
+                    continue  # 仅打包校验工具脚本，不带输出报告
+                if _skip(rel):
+                    continue
+                add_file(child, rel)
+
+        info_txt = (
+            "PKG_PROJECT=gauss_check\n"
+            f"PKG_ARCH={arch}\n"
+            "DEFAULT_PORT=8003\n"
+            "VERSION=1.0.0\n"
+        ).encode("utf-8")
+        ti = tarfile.TarInfo("PACKAGE_INFO.txt")
+        ti.size = len(info_txt); ti.mode = 0o644
+        ti.uid = ti.gid = 0; ti.uname = ti.gname = "root"
+        tf.addfile(ti, io.BytesIO(info_txt))
+    say(f"[构建] gauss_check（Java Web 巡检）源码 + lib 依赖 + web/query 已归档：{pkg.name}")
+    return pkg
+
+
 def build_source_package(project: str, arch: str, refresh_deps: bool = False,
                          out_dir: Optional[Path] = None) -> Path:
     """调用各项目既有构建方式生成原始离线包，返回原始包路径。
@@ -886,6 +963,9 @@ def build_source_package(project: str, arch: str, refresh_deps: bool = False,
 
     if project == "release_console":
         return _build_release_console_package(pdir, arch, out_dir=out_dir)
+
+    if project == "gauss_check":
+        return _build_gauss_check_package(pdir, arch, out_dir=out_dir)
 
     if project == "db_monitor_dsh":
         script = pdir / "deploy" / "release_offline.sh"
@@ -1156,7 +1236,7 @@ def build_parser() -> argparse.ArgumentParser:
     epilog = """\
 常用示例（在 02.ai_project 根目录：默认全部受管项目；在某个项目目录内：默认只打本项目）:
   python3 pack_offline.py                                   # 默认项目 × 2 种架构（x86_64 + aarch64）
-  python3 pack_offline.py --project all                     # 明确打全部受管项目
+  python3 pack_offline.py --project all                     # 明确打全部受管项目（含 gauss_check / release_console）
   python3 pack_offline.py --project db_diff                 # 只打包 db_diff（两种架构）
   python3 pack_offline.py --project analyze_scheduler --arch aarch64
   python3 pack_offline.py --arch x86_64 --out /tmp/offline   # 指定输出目录
@@ -1170,7 +1250,7 @@ def build_parser() -> argparse.ArgumentParser:
 """
     ap = argparse.ArgumentParser(
         prog="pack_offline.py",
-        description="db_diff / analyze_scheduler / db_monitor_dsh / gk_url / gk_git_check / gk_files / gk_tools / release_console 统一离线打包（x86_64 + aarch64）",
+        description="db_diff / analyze_scheduler / db_monitor_dsh / gk_url / gk_git_check / gk_files / gk_tools / release_console / gauss_check 统一离线打包（x86_64 + aarch64）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=epilog,
     )

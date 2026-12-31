@@ -97,7 +97,7 @@ for _stream in (sys.stdout, sys.stderr):
 ROOT = Path(__file__).resolve().parent
 # 受管项目清单（必须与下方 PROJECTS 的 key 完全一致；新增项目时两处一起改）
 PROJECT_NAMES = ("db_diff", "analyze_scheduler", "db_monitor_dsh", "gk_url",
-                 "gk_git_check", "gk_files", "gk_tools", "release_console")
+                 "gk_git_check", "gk_files", "gk_tools", "release_console", "gauss_check")
 
 
 def _detect_workspace() -> Tuple[Path, Optional[str]]:
@@ -156,6 +156,11 @@ PROJECTS: Dict[str, Dict[str, object]] = {
         "prefix": "",
         "ports": {"86": 8899, "50": 8899},
     },
+    "gauss_check": {
+        "label": "gauss_check 数据库巡检 Web（原 04.巡检，仓库 simsundb/checksql）",
+        "prefix": "",
+        "ports": {"86": 8003, "50": 8005},
+    },
 }
 ARCHES = ("x86_64", "aarch64")
 
@@ -183,6 +188,9 @@ SYNC_PATHS: Dict[str, List[str]] = {
     # release_console：不同步 console.json（86 现场配置/自动登记的服务保留不动），只同步代码
     "release_console": ["server.py", "start.sh", "static", "README.md", "console.server.json", "appctl.sh",
                         "pack_offline.py", "upload_offline.py"],
+    # gauss_check（原 04.巡检）：不同步 db-config.json / db.properties（含明文密码）
+    "gauss_check": ["GaussCheckWeb.java", "GaussCheck.java", "start_web.sh", "config.yaml",
+                    "README.md", "partkey_check.sql", "lib", "query", "web", "tools", "appctl.sh"],
 }
 
 # 这些路径在本地存在也不传输到远端（运行期/敏感/本地产物）
@@ -192,6 +200,7 @@ SYNC_EXCLUDES: List[str] = [
     "data/", "logs/", "run/", "config/", "dist/", "offline_packages/", "backups/",
     ".env", ".env.bak*", ".env.local", ".session_secret",
     "*.bak", "*.bak.*", "*.sqlite3", "*.sqlite3-*", "deploy_secrets*",
+    "db-config.json", "db.properties", ".db-config-*", ".build/", "*.xlsx",
 ]
 
 TARGETS: Dict[str, Dict[str, object]] = {
@@ -541,7 +550,8 @@ def sync_one(info: Dict[str, object], project: str, install_root: str,
     """
     if not shutil.which("rsync"):
         raise UploadError("本机未安装 rsync，请先安装（macOS 自带 / brew install rsync）")
-    pdir = WORKSPACE / project
+    local_dir = str(PROJECTS.get(project, {}).get("local_dir") or project)
+    pdir = WORKSPACE / local_dir
     if not pdir.is_dir():
         raise UploadError(f"本地项目目录不存在：{pdir}")
     rels = SYNC_PATHS.get(project) or []
@@ -709,7 +719,7 @@ def build_parser() -> argparse.ArgumentParser:
 """
     ap = argparse.ArgumentParser(
         prog="upload_offline.py",
-        description="db_diff / analyze_scheduler / db_monitor_dsh / gk_url / gk_git_check / gk_files / gk_tools / release_console 统一离线包上传与 rsync 快速发布（内部维护用）",
+        description="db_diff / analyze_scheduler / db_monitor_dsh / gk_url / gk_git_check / gk_files / gk_tools / release_console / gauss_check 统一离线包上传与 rsync 快速发布（内部维护用）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=epilog,
     )
