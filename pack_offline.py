@@ -757,6 +757,26 @@ def _build_gk_tools_package(pdir: Path, arch: str, out_dir: Optional[Path] = Non
     else:
         say(f"[缓存] 复用 gk_tools 离线 wheels 缓存（{len(_cached_names)} 个 whl，免联网）")
 
+    # Excel 智能处理依赖：pandas / numpy（按目标架构）/ xlrd / XlsxWriter 等；同样持久化缓存
+    bin_dir = dist / f".wheels_cache_gk_tools_{arch}"
+    _need_bin = ("pandas", "numpy", "xlrd", "xlsxwriter", "python_dateutil", "pytz", "tzdata", "six")
+    _bin_names = {w.name.lower() for w in bin_dir.glob("*.whl")} if bin_dir.is_dir() else set()
+    if not all(any(n.startswith(pref) for n in _bin_names) for pref in _need_bin):
+        if bin_dir.exists():
+            import shutil as _sh2
+            _sh2.rmtree(bin_dir)
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        platform_tag = "manylinux2014_aarch64" if arch == "aarch64" else "manylinux2014_x86_64"
+        rc = run_cmd([sys.executable, "-m", "pip", "download", "--dest", str(bin_dir),
+                      "--only-binary=:all:", "--platform", platform_tag,
+                      "--python-version", "311", "--implementation", "cp", "--abi", "cp311",
+                      "pandas==2.2.3", "numpy==1.26.4", "xlrd==2.0.1", "XlsxWriter==3.2.0",
+                      "python-dateutil==2.9.0.post0", "pytz==2024.2", "tzdata==2024.2", "six==1.16.0"], pdir)
+        if rc != 0:
+            raise RuntimeError(f"下载 gk_tools Excel 处理依赖 wheels 失败（{arch}）")
+    else:
+        say(f"[缓存] 复用 gk_tools {arch} Excel 依赖 wheels 缓存（{len(_bin_names)} 个 whl，免联网）")
+
     with tarfile.open(pkg, "w:gz", format=tarfile.PAX_FORMAT) as tf:
         def add_file(src: Path, arc: str) -> None:
             if _bad(arc):
@@ -814,19 +834,23 @@ def _build_gk_tools_package(pdir: Path, arch: str, out_dir: Optional[Path] = Non
                     ti.uid = ti.gid = 0; ti.uname = ti.gname = "root"
                     tf.addfile(ti, io.BytesIO(data))
 
-        for whl in sorted(extra_dir.glob("*.whl")):
-            if whl.name not in found_whls:
+        for _wdir in (extra_dir, bin_dir):
+            for whl in sorted(_wdir.glob("*.whl")):
+                if whl.name in found_whls:
+                    continue
                 found_whls.append(whl.name)
-            data = whl.read_bytes()
-            ti = tarfile.TarInfo(f"vendor/wheels/{whl.name}")
-            ti.size = len(data); ti.mode = 0o644
-            ti.uid = ti.gid = 0; ti.uname = ti.gname = "root"
-            tf.addfile(ti, io.BytesIO(data))
+                data = whl.read_bytes()
+                ti = tarfile.TarInfo(f"vendor/wheels/{whl.name}")
+                ti.size = len(data); ti.mode = 0o644
+                ti.uid = ti.gid = 0; ti.uname = ti.gname = "root"
+                tf.addfile(ti, io.BytesIO(data))
 
         missing_whls = [name for name, reqs in required_whls.items()
                         if not any(w.lower().startswith(req) for w in found_whls for req in reqs)]
         if missing_whls:
             raise RuntimeError(f"gk_tools 离线包缺少 wheels：{', '.join(missing_whls)}")
+        if not any(w.lower().startswith("pandas") for w in found_whls) or not any(w.lower().startswith("numpy") for w in found_whls):
+            raise RuntimeError("gk_tools 离线包缺少 pandas / numpy wheels（Excel 智能处理依赖）")
 
         info_txt = (
             "PKG_PROJECT=gk_tools\n"
