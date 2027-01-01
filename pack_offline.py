@@ -490,7 +490,7 @@ def _build_gk_files_package(pdir: Path, arch: str, out_dir: Optional[Path] = Non
         info_txt = (
             "PKG_PROJECT=gk_files\n"
             f"PKG_ARCH={arch}\n"
-            "DEFAULT_PORT=8007\n"
+            "DEFAULT_PORT=8013\n"
             "VERSION=1.0.0\n"
         ).encode("utf-8")
         ti = tarfile.TarInfo("PACKAGE_INFO.txt")
@@ -1164,9 +1164,9 @@ def print_manual_guide(arch: str, out_dir: Path) -> None:
     say(f"   # db_monitor_dsh（端口 8004）")
     say(f"   mkdir -p /opt/db_monitor_dsh && tar xzf /tmp/db_monitor_dsh-linux-{arch}-offline.tar.gz -C /opt/db_monitor_dsh")
     say(f"   cd /opt/db_monitor_dsh && bash appctl.sh --start --port 8004")
-    say(f"   # gk_files（端口 8007；打包时 --port N 可改默认端口）")
+    say(f"   # gk_files（端口 8013；打包时 --port N 可改默认端口）")
     say(f"   mkdir -p /opt/gk_files && tar xzf /tmp/gk_files-linux-{arch}-offline.tar.gz -C /opt/gk_files")
-    say(f"   cd /opt/gk_files && bash appctl.sh --start --port 8007")
+    say(f"   cd /opt/gk_files && bash appctl.sh --start --port 8013")
     say(f"   # gk_tools（端口 8012；打包时 --port N 可改默认端口）")
     say(f"   mkdir -p /opt/gk_tools && tar xzf /tmp/gk_tools-linux-{arch}-offline.tar.gz -C /opt/gk_tools")
     say(f"   cd /opt/gk_tools && bash appctl.sh --start --port 8012")

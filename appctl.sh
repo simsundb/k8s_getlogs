@@ -30,7 +30,7 @@
 #   db_monitor_dsh     86:8004                   50:8004
 #   gk_url             86:8011                   50:8011
 #   gk_git_check       86:8006                   50:8006
-#   gk_files           86:8007                   50:8007
+#   gk_files           86:8013                   50:8013
 #   gk_tools           86:8012                   50:8012
 #   release_console    86:8899                   50:8899
 #   gauss_check        86:8003                   50:8005（原 04.巡检，Java Web，部署目录 /opt/gauss_check）
@@ -233,7 +233,7 @@ resolve_port() {
             if [ -f "$APP_DIR/run/port" ]; then
                 p="$(tr -dc '0-9' < "$APP_DIR/run/port" 2>/dev/null)"
             fi
-            fallback=8007
+            fallback=8013
             ;;
         gk_tools)
             if [ -f "$APP_DIR/run/port" ]; then

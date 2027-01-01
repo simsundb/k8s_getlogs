@@ -144,7 +144,7 @@ PROJECTS: Dict[str, Dict[str, object]] = {
     "gk_files": {
         "label": "gk_files 文件页面管理（全文检索）",
         "prefix": "",
-        "ports": {"86": 8007, "50": 8007},
+        "ports": {"86": 8013, "50": 8013},
     },
     "gk_tools": {
         "label": "gk_tools 工具平台（Excel/CSV 导入 GaussDB）",
@@ -734,7 +734,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--stage-dir", default="/opt/offline_packages",
                     help="远端离线包暂存目录（默认 /opt/offline_packages）")
     ap.add_argument("--port", type=int, default=None,
-                    help="覆盖部署后提示的启动端口（默认用项目默认端口，如 gk_files=8007；范围 1~65535）")
+                    help="覆盖部署后提示的启动端口（默认用项目默认端口，如 gk_files=8013；范围 1~65535）")
     ap.add_argument("--deploy", action="store_true",
                     help="上传并校验后解压到远端项目目录（不启动服务）")
     ap.add_argument("--install-root", default="/opt",
